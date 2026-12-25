@@ -92,14 +92,35 @@ for _r in MASTER_JSON_DATA.get("evCampaign") or []:      # unused stageId slots 
     _n = max(0, min(int(_r.get("validStageId", 0)), 5))
     _r["stageId"] = list(_r.get("stageId", []))[:_n] + [0] * (5 - _n)
 
-# 2026-12-25 untested: new: evResource guard at load
-# /system/resourceEv (27) serves no event packs: a current evResource row would make the title start a download the
-# reply cannot fill. Every row ends in 2016; keep it that way until the packs are served.
-_now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+# 2026-12-25 new: where an event pack lives (served by /system/resourceEv, 27, through /data/resource)
+def event_pack_paths(resource_id) -> tuple:
+    """(<KHUX_DATA_DIR>/R/<id>.mp4, <id>.png): a BGAD container + its index, like misc.mp4 / misc.png."""
+    pack_dir = os.path.join(os.environ.get("KHUX_DATA_DIR", ""), "R")
+    return os.path.join(pack_dir, f"{resource_id}.mp4"), os.path.join(pack_dir, f"{resource_id}.png")
+
+
+def has_event_pack(resource_id) -> bool:
+    return all(os.path.isfile(p) for p in event_pack_paths(resource_id))
+
+
+# 2026-12-25 untested: evResource guard at load; new: switches off current rows without a pack
+# The title asks 27 from its CACHED master for every row with validResource != 0, an endTime ahead by the device clock
+# and no installed pack. A reply without the pack would install an empty r/<id>.mp4 (or loop on a download error), so
+# a row still current (endTime later than now minus EV_RESOURCE_MARGIN_DAYS, for device clocks / time zones) with no
+# pack files gets validResource 0 (the client skips those before reading dates; the same result on every start).
+# Ended rows (all of today's, 2016) are left as they are, so the served table only changes when a current row does;
+# the devices see that change only after a master re-download: bump MASTER_REV.
+EV_RESOURCE_MARGIN_DAYS = 2
+_since = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - EV_RESOURCE_MARGIN_DAYS * 86400))
+_changed = []
 for _r in MASTER_JSON_DATA.get("evResource") or []:
-    if str(_r.get("endTime", "")) > _now:
-        logging.getLogger("khux").error("evResource %s ends %s: the client will ask /system/resourceEv for a pack "
-                                        "the server does not have", _r.get("resourceId"), _r.get("endTime"))
+    if _r.get("validResource") and str(_r.get("endTime", "")) > _since and not has_event_pack(_r.get("resourceId")):
+        _r["validResource"] = 0
+        _changed.append(_r.get("resourceId"))
+if _changed:
+    logging.getLogger("khux").error("evResource %s have no pack in %s: served with validResource 0. Bump MASTER_REV "
+                                    "(handlers.py) by 1 so clients re-download the master.", _changed,
+                                    os.path.dirname(event_pack_paths(0)[0]))
 
 # every ranking period gets its own dated row (ranking.dated_rows, GUESS: RK5)
 from .ranking import dated_rows as _dated_rows   # noqa: E402

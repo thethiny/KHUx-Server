@@ -92,6 +92,8 @@ class User(Base):
     # profile "Play Style": chosen time slots 1..6 (comma list, up to 3) and Hardcore/Core/Casual
     play_timezones: Mapped[str] = mapped_column(String, default="")
     play_frequently: Mapped[int] = mapped_column(Integer, default=0)
+    # 2026-12-25 new: birthday from the tutorial's birthday screen (62 step 1) or 40, "YYYY-MM"; "" = unknown
+    birthday: Mapped[str] = mapped_column(String, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
@@ -187,6 +189,30 @@ class LastReply(Base):
     ruv: Mapped[str] = mapped_column(String)
     status: Mapped[int] = mapped_column(Integer, default=200)
     body: Mapped[str] = mapped_column(String)
+
+
+# --------------------------------------------------------------------------- account links (link.py)
+# 2026-12-25 new: a social-network login linked to an account (Facebook only: platformType 1)
+class AccountLink(Base):
+    """One link per account. Invariant: a credential (token_hash, unique) belongs to one account at most."""
+    __tablename__ = "account_links"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    platform_type: Mapped[int] = mapped_column(Integer, default=1)
+    token_hash: Mapped[str] = mapped_column(String, unique=True, index=True)
+    link_platform_id: Mapped[str] = mapped_column(String, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+# 2026-12-25 new: the avatar link pairing (pincode, actions 132-136)
+class AvatarSync(Base):
+    """A player's link number and partner. Invariants: pin_code unique; partner_id set on both sides or neither."""
+    __tablename__ = "avatar_syncs"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    pin_code: Mapped[Optional[str]] = mapped_column(String, unique=True, nullable=True)
+    partner_id: Mapped[int] = mapped_column(Integer, default=0)
+    linked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 # --------------------------------------------------------------------------- multiplayer (party.py)
@@ -365,6 +391,7 @@ def _migrate(engine, inspector):
         "deck_cost_prize": "INTEGER DEFAULT 0",
         "play_timezones": "VARCHAR DEFAULT ''",
         "play_frequently": "INTEGER DEFAULT 0",
+        "birthday": "VARCHAR DEFAULT ''",
     }
     added = []
     with engine.connect() as conn:

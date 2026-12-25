@@ -162,9 +162,12 @@ p{line-height:1.6;font-size:13px}
 # ── Renderers ─────────────────────────────────────────────────────────────────
 
 
-def _render_list(base_url: str) -> str:
+# 2026-12-25 new: cat filters the list to one category (28 viewUrl)
+def _render_list(base_url: str, cat: int = 0) -> str:
     items = []
     for n in NOTICES:
+        if cat and n["cat"] != cat:
+            continue
         cat_label, cat_class = CATEGORIES[n["cat"]]
         items.append(
             f'<li><span class="date">{n["date"]}</span>'
@@ -239,9 +242,10 @@ async def agreement_page():
     return HTMLResponse(_render_agreement())
 
 
+# 2026-12-25 new: cat filter
 @router.get("/information/list")
-async def info_list():
-    return HTMLResponse(_render_list("/information"))
+async def info_list(cat: int = 0):
+    return HTMLResponse(_render_list("/information", cat))
 
 
 @router.get("/information/detail/{notice_id:int}")

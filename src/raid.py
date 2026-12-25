@@ -216,11 +216,12 @@ def apply_damage(raid, parts):
     return total
 
 
+# 2026-12-25 new: items carry the medal's skill
 def reward_rows(raid, mvp=True):
     """Roll the defeated boss's three reward tables (raidEnemy rewardId / mvpRewardId / destroyAllRewardId for
     its level). Returns {"subdueId": slot, "mvpId": slot, "partAllId": slot} with 1-BASED slot numbers (the
     client shows table.type/id/num[slot - 1]: RaidBossResultPopUp -> sub_5B730C, std::array<int,4>::at) and
-    the (type, id, num) items won. partAllId 0 = not every part was destroyed (no destroy-all reward)."""
+    the (type, id, num, (skillType, skillId, skillLv)) items won (2026-12-25 new: with the skill). partAllId 0 = not every part was destroyed (no destroy-all reward)."""
     import random
     enemy = _row("raidEnemy", "raidEnemyId", raid["enemyId"]) or {}
     idx = _level_index(enemy, raid["level"]) if enemy else 0
@@ -236,7 +237,8 @@ def reward_rows(raid, mvp=True):
         # rarest slot first; each slot's odds is out of 100000 (slot 1 is the 100000 "always" entry)
         won = next((k for k in range(n - 1, 0, -1) if random.randrange(100000) < row["odds"][k]), 0)
         slots[key] = won + 1
-        items.append((row["type"][won], row["id"][won], row["num"][won]))
+        items.append((row["type"][won], row["id"][won], row["num"][won],
+                      (row["assignSkillType"][won], row["assignSkillId"][won], row["assignSkillLv"][won])))
     return slots, items
 
 

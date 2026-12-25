@@ -2,6 +2,14 @@
   "_comment": "The server's campaign schedule: what runs and when (login gifts, daily login rewards, story milestone bonuses, extra events), plus master evStage / evCampaign rows that never run. Loaded at startup (src/events.py). Dates are server-local; repeat 'yearly' replays a dated window every year on the same month/day, 'once' runs only in the given year, 'always' ignores the dates. Item types: 2 Jewel, 3 Medal, 4 Munny (reward types). Edit this file to change the schedule - the code only knows how to run each kind.",
   "campaigns": [
     {
+      "id": "avatar-link",
+      "kind": "avatar_link",
+      "name": "Avatar Link Reward",
+      "items": [],
+      "enabled": true,
+      "source": "GUESS LK3: the original link (KHchi avatar campaign) rewards are unknown; both paired players get these items in the present box. Empty = the popup only."
+    },
+    {
       "id": "start-dash-campaign",
       "kind": "daily_login",
       "name": "Start Dash Campaign",

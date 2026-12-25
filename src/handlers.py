@@ -27,6 +27,7 @@ from . import ranking as granking
 from . import stagemap
 from . import gacha
 from . import events as gevents
+from . import link as glink
 
 logger = logging.getLogger(__name__)
 
@@ -394,9 +395,10 @@ def handle_stage_continue(request_data: dict, user: Optional[User], db_session: 
     )
 
 
+# 2026-12-25 new: every owned skill (the client replaces its list)
 @register(11)  # GET /user/skill
 def handle_user_skill(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, userSkills=[])
+    return build_response(user, userSkills=gstate.skill_list(gstate.load(user, db_session)) if user else [])
 
 
 @register(13)  # GET /user/medal
@@ -698,6 +700,7 @@ def handle_union_change(request_data: dict, user: Optional[User], db_session: DB
     return build_response(user, userData={"userDetail": _user_detail(user)}, userStone=_user_stone(user))
 
 
+# 2026-12-25 new: stores the step-1 birthday
 @register(62)  # POST /tutorial/progress
 def handle_tutorial_progress(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # the client sends steps 1-6 (executeTutorialProgress callers); the tutorial is done by /tutorial/status 995
@@ -723,6 +726,8 @@ def handle_tutorial_progress(request_data: dict, user: Optional[User], db_sessio
         union_id = request_data.get("unionId")
         if union_id is not None:
             user.union_id = union_id
+        if request_data.get("birthday"):             # step 1: "YYYY-MM-01 00:00:00" from the birthday screen
+            _set_birthday(user, request_data["birthday"])
         if progression > user.tutorial_progression:
             user.tutorial_progression = progression
         db_session.add(user)
@@ -830,9 +835,9 @@ def handle_keyblade_update(request_data: dict, user: Optional[User], db_session:
     return build_response(user, userKeyblades=keyblades)
 
 
+# 2026-12-25 new: reads state.medal_row
 def _medal_row(medal_id: int) -> dict:
-    from .master import MASTER_JSON_DATA
-    return next((m for m in MASTER_JSON_DATA.get("medal", []) if m["medalId"] == medal_id), {})
+    return gstate.medal_row(medal_id)
 
 
 def _burst_row(burst_id) -> Optional[dict]:
@@ -891,50 +896,113 @@ def _fusion_cost(base: dict, base_row: dict, n: int) -> int:
     return cost
 
 
-# 2026-12-25 untested: unknown base -> client_error (sessionTO)
+# enhanceEffect (MixedResultLine): 3 plays "Wonderful", 2 "Great", anything else is a plain success. The server
+# rolls it and multiplies the EXP: medalMisc 119 (x2) / 118 (x1.5), which the client never reads. Chances per
+# 10000 fusions: GUESS: F3. The client shows after.exp - before.exp, i.e. the multiplied EXP.
+ENHANCE_NORMAL, ENHANCE_GREAT, ENHANCE_WONDERFUL = 1, 2, 3
+ENHANCE_ODDS = ((ENHANCE_WONDERFUL, 300, 119), (ENHANCE_GREAT, 1000, 118))
+_ENHANCE_RECORD = {ENHANCE_NORMAL: "medalEnhanceSuccess", ENHANCE_GREAT: "medalEnhanceBigSuccess",
+                   ENHANCE_WONDERFUL: "medalEnhanceGreatSuccess"}
+
+
+# 2026-12-25 new: rolls the fusion effect -> (enhanceEffect, EXP multiplier / 10000)
+def _enhance_roll() -> tuple:
+    r, acc = random.randrange(10000), 0
+    for effect, chance, misc_id in ENHANCE_ODDS:
+        acc += chance
+        if r < acc:
+            return effect, _medal_misc(misc_id)[0] or 10000
+    return ENHANCE_NORMAL, 10000
+
+
+# 2026-12-25 new: skill overwrite chance, as the fusion screen shows it
+def _overwrite_rate(st: dict, comps: list) -> tuple:
+    """SceneMixedMedal_Materials: the first component's skill is the one offered. Every component whose skill shares
+    its categoryEvolve adds medalMisc 121 + (122 - 121) * (level - 1) / (maxLv - 1) (20%..100%); the sum is
+    multiplied by the skill-rate campaign (evCampaign type 16) and capped at 100%. -> (rate / 10000, skill)."""
+    first = gstate.find_skill(st, (comps[0].get("userSkills") or [0])[0]) if comps else None
+    first_row = gstate.skill_row(first["skillId"]) if first else None
+    if not first_row:
+        return 0, None
+    lo, hi = _medal_misc(121)[0], _medal_misc(122)[0]
+    total = 0.0
+    for m in comps:
+        s = gstate.find_skill(st, (m.get("userSkills") or [0])[0])
+        row = gstate.skill_row(s["skillId"]) if s else None
+        if row and row.get("categoryEvolve") == first_row.get("categoryEvolve"):
+            total += lo + (hi - lo) * (s["level"] - 1) / max(int(row.get("maxLv", 2) or 2) - 1, 1)
+    return min(int(total * _campaign_power(16) / 10000.0), 10000), first
+
+
+def _medal_copy(m: dict) -> dict:
+    return dict(m, userSkills=list(m.get("userSkills", [])))
+
+
+# 2026-12-25 new: fusion with the skill overwrite and the Great / Wonderful roll
 @register(53)  # POST /user/medal/enhance (fusion)
 def handle_medal_enhance(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {baseUserMedalId, componentUserMedalIds, isOverwriteSkill}
-    # response (verifyResponse case 53): userSkills + userData.userPoint + UserMedalEnhance {before/after
-    # EnhanceUserMedal (UserMedal), enhanceEffect, overwriteSkills [], successOverwrite} + componentUserMedalIds
+    # response (verifyResponse case 53), applied in this order: userSkills = the skill ids REMOVED (the components'
+    # skills, plus the base's old one when overwritten), overwriteSkills = upserted (the base's new skill),
+    # afterEnhanceUserMedal upserted (its userSkills list the new id), componentUserMedalIds removed.
+    # successOverwrite 1 flashes the skill name on the result screen.
     logger.info("MEDAL ENHANCE: %s", request_data)
     base_id = request_data.get("baseUserMedalId")
-    comps = set(request_data.get("componentUserMedalIds", [])) - {base_id}
+    order = [i for i in dict.fromkeys(request_data.get("componentUserMedalIds", [])) if i != base_id]
     with gstate.State(user, db_session) as st:
         base = next((m for m in st["medals"] if m["userMedalId"] == base_id), None)
         if base is None:             # the client's list is out of step (53 is retryable: back to the title)
             return client_error(53, request_data, user, "That Medal is no longer available.")
-        before = dict(base)
+        before = _medal_copy(base)
         base_row = _medal_row(base["medalId"])
+        by_id = {m["userMedalId"]: m for m in st["medals"]}
+        comp_medals = [by_id[i] for i in order if i in by_id]
+        comps = {m["userMedalId"] for m in comp_medals}
         cost = _fusion_cost(base, base_row, len(comps))      # from the base as it was, like the client's preview
         gained, burst_up = 0, 0
-        for m in st["medals"]:
-            if m["userMedalId"] in comps:
-                row = _medal_row(m["medalId"])
-                gained += _fusion_exp(base, base_row, m, row)
-                burst_up += _burst_up(base_row, row, m)
-        st["medals"] = [m for m in st["medals"] if m["userMedalId"] not in comps]
-        for kb in st["keyblades"]:
-            kb["deckMedals"] = [0 if mid in comps else mid for mid in kb["deckMedals"]]
+        for m in comp_medals:
+            row = _medal_row(m["medalId"])
+            gained += _fusion_exp(base, base_row, m, row)
+            burst_up += _burst_up(base_row, row, m)
+        effect, power = _enhance_roll()
+        gained = int(gained * power / 10000)
+        removed = gstate.skills_of(st, comp_medals)           # full records: the client drops them by id
+        success, new_skill, carried = 0, None, None
+        # offered whenever component 1 has a skill, also onto a skillSlot-0 base (it then gets one slot: GUESS SK6)
+        if int(request_data.get("isOverwriteSkill") or 0) and comp_medals:
+            rate, src = _overwrite_rate(st, comp_medals)
+            if src and random.randrange(10000) < rate:
+                success, carried = 1, (src["skillId"], src["exp"])      # skill id, level and EXP of component 1
+            logger.info("  SKILL OVERWRITE: skill %s at %d/10000 -> %s", src and src["skillId"], rate,
+                        "success" if success else "failed")
+        gstate.remove_medals(st, comps)                       # with the components' skills
+        if success:
+            removed += gstate.skills_of(st, [base])
+            gstate.remove_skills(st, list(base.get("userSkills", [])))
+            new_skill = gstate.add_skill(st, base, carried[0], exp=carried[1],
+                                         slots=max(gstate.skill_slots(base), 1))
+            success = int(new_skill is not None)
         base["exp"] += gained
         while base["level"] < base_row.get("maxLv", 1) and base["exp"] >= _medal_need_exp(base_row, base["level"]):
             base["level"] += 1
         if burst_up:
             cap = (_burst_row(base_row.get("burstId")) or {}).get("maxEnhanceCount", 0)
             base["burstUpperNumber"] = min(base.get("burstUpperNumber", 0) + burst_up, cap)
-        after = dict(base)
+        after = _medal_copy(base)
+        gstate.record(st, _ENHANCE_RECORD[effect])
+        gstate.record(st, "useMoney", min(cost, user.money if user else 0))
     if user:
         user.money = max(0, user.money - cost)
-    logger.info("MEDAL ENHANCE: +%d exp -> lv %d exp %d, special +%d, cost %d", gained, after["level"],
-                after["exp"], burst_up, cost)
+    logger.info("MEDAL ENHANCE: +%d exp (effect %d) -> lv %d exp %d, special +%d, cost %d", gained, effect,
+                after["level"], after["exp"], burst_up, cost)
     return build_response(user,
-        userSkills=[],
+        userSkills=removed,
         userData={"userPoint": _user_point(user)},
         beforeEnhanceUserMedal=before,
         afterEnhanceUserMedal=after,
-        enhanceEffect=0,
-        overwriteSkills=[],
-        successOverwrite=0,
+        enhanceEffect=effect,
+        overwriteSkills=[dict(new_skill)] if new_skill else [],
+        successOverwrite=success,
         # case 53 also reads the consumed medals back (IsUint64 array) to drop them from the client's list
         componentUserMedalIds=sorted(comps),
     )
@@ -952,6 +1020,7 @@ def _quests_cleared(user: Optional[User], db_session: DBSession) -> int:
     return len(gstate.load(user, db_session)["stages"]) if user else 0
 
 
+# 2026-12-25 new: draws left on day-limited banners
 @register(70)  # GET /gacha/list
 def handle_gacha_list(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # Our own banners (data/banners.json, src/gacha.py), unlocked by story progress.
@@ -959,11 +1028,26 @@ def handle_gacha_list(request_data: dict, user: Optional[User], db_session: DBSe
         entries = [gacha.list_entry(_TUTORIAL_BANNER)]
     else:
         done = _quests_cleared(user, db_session)
-        entries = [gacha.list_entry(b) for b in gacha.banners() if gacha.unlocked(b, done)]
+        st = gstate.load(user, db_session) if user else {}
+        entries = [gacha.list_entry(b, _draws_left(st, b)) for b in gacha.banners() if gacha.unlocked(b, done)]
     return build_response(user, gachaList=entries)
 
 
-# 2026-12-25 untested: refusals are errors, spend via _spend_jewels
+# 2026-12-25 new: draws left today on a day-limited banner (counts per server day in st["gacha_day"])
+def _draws_left(st: dict, b: dict) -> int:
+    rec = st.get("gacha_day") or {}
+    used = rec.get("counts", {}).get(str(b["id"]), 0) if rec.get("day") == _bonus_day() else 0
+    return max(gacha.day_limit(b) - used, 0)
+
+
+def _count_draw(st: dict, b: dict) -> None:
+    rec = st.setdefault("gacha_day", {"day": _bonus_day(), "counts": {}})
+    if rec.get("day") != _bonus_day():
+        rec.update(day=_bonus_day(), counts={})
+    rec["counts"][str(b["id"])] = rec["counts"].get(str(b["id"]), 0) + 1
+
+
+# 2026-12-25 new: day limits, banner bonus medals, userSkills of the drawn medals
 @register(71)  # POST /gacha/draw
 def handle_gacha_draw(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {drawMedalTypeId, count}; the banner decides how many medals one purchase gives
@@ -973,6 +1057,8 @@ def handle_gacha_draw(request_data: dict, user: Optional[User], db_session: DBSe
     if b is None or (not tutorial and not gacha.unlocked(b, _quests_cleared(user, db_session))):
         logger.warning("GACHA DRAW refused: banner %s not available", draw_type_id)
         return build_error(user, "This draw is not available.")
+    if not tutorial and gacha.day_limit(b) and _draws_left(gstate.load(user, db_session), b) <= 0:
+        return build_error(user, "You have reached today's limit for this draw.")
     # Jewels only (no real money on the private server). The tutorial draw costs its 300 too (the starting
     # Jewels) but is never refused: the guide cannot go on without it.
     price = min(b["price"], (user.free_stone or 0) + (user.pay_stone or 0)) if tutorial else b["price"]
@@ -981,9 +1067,16 @@ def handle_gacha_draw(request_data: dict, user: Optional[User], db_session: DBSe
         return build_error(user, "You don't have enough Jewels.")
     db_session.add(user)
     ids = gacha.draw(b)
+    add_type, bonus_ids = gacha.bonus(b) if not tutorial else (1, [])
     with gstate.State(user, db_session) as st:
         owned = {m["medalId"] for m in st["medals"]}
         drawn = [gstate.add_medal(st, mid) for mid in ids]
+        extra = [gstate.add_medal(st, mid) for mid in bonus_ids]
+        drawn += extra
+        gstate.record(st, "raiseDraw")
+        if not tutorial and gacha.day_limit(b):
+            _count_draw(st, b)
+        skills = gstate.skills_of(st, drawn)
     first = []
     for m in drawn:
         if m["medalId"] not in owned:
@@ -994,11 +1087,12 @@ def handle_gacha_draw(request_data: dict, user: Optional[User], db_session: DBSe
         userData={"userPoint": _user_point(user)},
         userStone=_user_stone(user),
         userMedals=drawn,
-        userSkills=[],
+        userSkills=skills,
         userMaterials=[],
         # addType 1 = no bonus: anything else makes SceneDrawRaise open the "You got a bonus!" popup (+684), whose
-        # exit skips the shop's normal return - and with it the tutorial's next guide (phase 210)
-        gachaBonus={"addType": 1, "userMedalIds": []},
+        # exit skips the shop's normal return - and with it the tutorial's next guide (phase 210); never in the
+        # tutorial. The bonus medals are in userMedals too.
+        gachaBonus={"addType": add_type, "userMedalIds": [m["userMedalId"] for m in extra]},
         firstGetUserMedalIds=first,
     )
 
@@ -1078,6 +1172,12 @@ def handle_stage_support_list(request_data: dict, user: Optional[User], db_sessi
     return build_response(user, supportUsers=supports or [_sora_support(user, db_session)])
 
 
+# 2026-12-25 new: the skill records of a lent medal (SupportUser.userSkills; the battle uses entry 0)
+def _lent_skills(db_session: DBSession, owner: User, medal: dict) -> list:
+    return gstate.skills_of(gstate.load(owner, db_session), [medal])[:gstate.MEDAL_SKILL_CAP]
+
+
+# 2026-12-25 new: titles and the lent medal's skills
 def _supporter(db_session: DBSession, user: Optional[User], support_uid) -> dict:
     """The SupportUser entry for a supporter id (Sora or another player)."""
     support_uid = int(support_uid or 0)
@@ -1086,6 +1186,7 @@ def _supporter(db_session: DBSession, user: Optional[User], support_uid) -> dict
         return _sora_support(user, db_session)
     e = _support_entry(o.id, o.user_name or "Player", _lux_rank(o), _support_medal(o, db_session), _user_avatar(o), o,
                        is_party=_same_party(db_session, user, o.id))
+    e.update(_user_titles(o), userSkills=_lent_skills(db_session, o, e["userMedal"]))
     kbs = _user_keyblades(o, db_session)                           # the owner's favourite keyblade, as in 80
     kb = next((k for k in kbs if k.get("isFavorite")), kbs[0] if kbs else None)
     e["keybladeId"] = kb["keybladeId"] if kb else 1000
@@ -1180,6 +1281,7 @@ def _raid_party(db_session: DBSession, uid: int) -> list:
     return [uid] + ([m.user_id for m in gparty.members(db_session, pid) if m.user_id != uid] if pid else [])
 
 
+# 2026-12-25 new: reward medals keep their skill; counts MVPs
 def _raid_rewards(user: Optional[User], db_session: DBSession, with_users: bool) -> list:
     """Pending rewards of defeated raids this player fought (each handed out once), as RaidReward entries.
     Victory (subdue) to every participant; MVP to the top damage dealer and to the host (discoverer), once if
@@ -1199,13 +1301,16 @@ def _raid_rewards(user: Optional[User], db_session: DBSession, with_users: bool)
             mvp_uid = _raid_mvp(db_session, row.id)
             slots, items = graid.reward_rows(raid, mvp=uid in (mvp_uid, row.discoverer_id))
             medals = []
-            for rtype, rid, num in items:
-                medals += _grant(user, st, rtype, rid, num)
+            for rtype, rid, num, skill in items:
+                medals += _grant(user, st, rtype, rid, num, skill)
+            if mvp_uid == uid and user:
+                user.mvp_count = (user.mvp_count or 0) + 1
             entry = {
                 "raidId": raid["raidId"], "level": raid["level"], **slots,
                 "parts": graid.info(raid)["parts"],
                 "mvpTotalDamage": max((p.damage for p in graid.participants(db_session, row.id)), default=0),
-                "userMedals": medals, "userSkills": [], "userMaterials": gstate.materials_list(st),
+                "userMedals": medals, "userSkills": gstate.skills_of(st, medals),
+                "userMaterials": gstate.materials_list(st),
             }
             if with_users:
                 entry["discoverer"] = _raid_user(db_session.get(User, row.discoverer_id))
@@ -1247,7 +1352,7 @@ def handle_raid_member(request_data: dict, user: Optional[User], db_session: DBS
                           mvpUserId=(_raid_mvp(db_session, row.id) if row else 0) or (user.id if user else 0))
 
 
-# 2026-12-25 untested: boss no longer active -> error
+# 2026-12-25 untested: boss no longer active -> error; new: vitalsLog helpers, raid campaigns, join counters
 @register(112)  # POST /raid/start {raidId, supportUserId, userKeybladeId}
 def handle_raid_start(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # The boss may be the player's own or a party member's (/raid/list). The fighter becomes a participant.
@@ -1279,19 +1384,52 @@ def handle_raid_start(request_data: dict, user: Optional[User], db_session: DBSe
             st["stage_keyblade"] = request_data.get("userKeybladeId", 1)
             st["stage_start"] = {"supportUserId": int(request_data.get("supportUserId") or 0),
                                  "userKeybladeId": request_data.get("userKeybladeId", 1)}
+            if not resume:
+                gstate.record(st, "bossBattleJoinMe" if row.discoverer_id == uid else "bossBattleJoinOther")
     return build_response(user,
         userData={"userPoint": _user_point(user)},
         raid=graid.info(raid),
-        players=[], vitalsLog=[], partsLog=[],
+        # vitalsLog: the raid team's attackers - up to 6 helper avatars jump in during the player's attack (partsLog:
+        # helpers covering a part; players: no reader). Filled with the others who have hit this boss.
+        players=[], vitalsLog=_raid_helpers(db_session, row, uid) if row else [], partsLog=[],
         startRaidData={"raidId": row.id if row else 0,
                        "supportUserId": request_data.get("supportUserId", 0),
                        "userKeybladeId": request_data.get("userKeybladeId", 1)},
         discovererUserId=row.discoverer_id if row else uid,
-        campaigns=[],
+        campaigns=_stage_campaigns(raid.get("stageId", 0)),
         supportUsers=_chosen_supporters(db_session, user, request_data, friend_points=not resume),
     )
 
 
+RAID_HELPERS = 6
+_DEFAULT_KEYBLADE = 1000         # keyblade master: Starlight, the first keyblade
+
+
+# 2026-12-25 new: the other players who hit this boss, as 112 vitalsLog helpers (damage = their total)
+def _raid_helpers(db_session: DBSession, row, uid: int) -> list:
+    """damage is only a floating number when the helper hits (the boss HP comes from raid.parts); keybladeId styles
+    the helper avatar (a real keyblade id); partsId is not read for attackers."""
+    out = []
+    for p in sorted(graid.participants(db_session, row.id), key=lambda p: -p.damage):
+        o = db_session.get(User, p.user_id) if p.user_id != uid and p.damage > 0 else None
+        if o is None:
+            continue
+        kbs = _user_keyblades(o, db_session)
+        kb = next((k for k in kbs if k.get("isFavorite")), kbs[0] if kbs else None)
+        out.append({"userAvatar": _user_avatar(o), "damage": min(int(p.damage), 0x7FFFFFFF),
+                    "name": o.user_name or "Player", "partsId": 1,
+                    "keybladeId": kb["keybladeId"] if kb else _DEFAULT_KEYBLADE})
+        if len(out) >= RAID_HELPERS:
+            break
+    return out
+
+
+# 2026-12-25 new: the running campaign ids that cover a stage (103 / 112 / 116 campaigns)
+def _stage_campaigns(stage_id: int) -> list:
+    return [r["campaignId"] for r in gevents.active_campaigns() if gevents.campaign_applies(r, stage_id)]
+
+
+# 2026-12-25 new: reliefFlag once per own boss, raid counters
 @register(113)  # POST /raid/clear
 def handle_raid_clear(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {parts:[{raidEnemyId, partsId, hp, damage}], getPoint:{exp, money, lux}, maximumDamage, burst}.
@@ -1303,11 +1441,20 @@ def handle_raid_clear(request_data: dict, user: Optional[User], db_session: DBSe
         row = graid.by_id(db_session, st.pop("raid_playing", None))
         raid = graid.load(row) if row else None
         before = raid["status"] if raid else None
+        relief = 0
         if raid and raid["status"] == graid.RAID_STATUS_ACTIVE:
+            hp_before = list(raid["hp"])
             dealt = graid.apply_damage(raid, request_data.get("parts"))
             graid.participant(db_session, row.id, uid).damage += dealt
+            gstate.record(st, "dropParts", sum(1 for a, b in zip(hp_before, raid["hp"]) if a > 0 and b == 0))
+            gstate.record_best(st, "maxDamageOneTurn", int(request_data.get("maximumDamage", 0) or 0))
+            # reliefFlag 1: the client sends 35 (help request) before the result - own boss, still up; once per
+            # boss (GUESS: R8)
+            if raid["status"] == graid.RAID_STATUS_ACTIVE and row.discoverer_id == uid and not raid.get("relief"):
+                raid["relief"], relief = 1, 1
             graid.save(row, raid)
             if raid["status"] == graid.RAID_STATUS_DEFEATED:
+                gstate.record(st, "dropBoss")
                 host = db_session.get(User, row.discoverer_id)
                 if host:                                     # the summoner's boss goes up a level (wiki)
                     if host.id == uid:
@@ -1331,6 +1478,8 @@ def handle_raid_clear(request_data: dict, user: Optional[User], db_session: DBSe
             time_status = 2
     if user and raid is not None:
         gp = request_data.get("getPoint", {})
+        with gstate.State(user, db_session) as st:
+            gstate.record(st, "getMoney", int(gp.get("money", 0) or 0))
         user.exp += gp.get("exp", 0)
         user.money += gp.get("money", 0)
         _add_lux(user, gp.get("lux", 0))
@@ -1338,7 +1487,7 @@ def handle_raid_clear(request_data: dict, user: Optional[User], db_session: DBSe
         userData={"userPoint": _user_point(user), "userDetail": _user_detail(user),
                   "stageResumption": _stage_resumption(user, db_session)},
         raidTimeStatus=time_status,
-        reliefFlag=0,
+        reliefFlag=relief,
         userSkills=[], userTitles=[],
         userKeyblades=_user_keyblades(user, db_session),
     )
@@ -1353,6 +1502,7 @@ def handle_raid_list(request_data: dict, user: Optional[User], db_session: DBSes
     return build_response(user, raids=raids)
 
 
+# 2026-12-25 new: userRandomEnemies from the map's random teams
 @register(103)  # POST /stage/start
 def handle_stage_start(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     stage_id = int(request_data.get("stageId") or 0)
@@ -1392,12 +1542,11 @@ def handle_stage_start(request_data: dict, user: Optional[User], db_session: DBS
     return build_response(user,
         userData={"userPoint": _user_point(user)},
         # uniqueSymbolEnemyIds listed here are NOT spawned (StageManager::hasRandomEnemySymbol skips teams whose
-        # random-symbol id is in the list); empty = every random team appears
-        userRandomEnemies=[],
+        # random-symbol id is in the list, and the enemies-left count drops by the number listed); never 0
+        userRandomEnemies=[{"uniqueSymbolEnemyId": t} for t in stagemap.dropped_random_teams(stage_id)],
         userEnemyDropItems=[{"uniqueEnemyId": int(uid), "dropItemTypeIds": e["drop"]}
                             for uid, e in drops["enemies"].items()],
-        userTreasures=[{"uniqueTreasureId": int(uid), "dropItemTypeIds": e["drop"]}
-                       for uid, e in drops["treasures"].items()],
+        userTreasures=_treasure_list(drops),
         startStageData={
             "stageId": stage_id,
             # the chosen supporter, echoed: BattleUtil::getSupportMedal looks this id up in the 102 support
@@ -1409,7 +1558,7 @@ def handle_stage_start(request_data: dict, user: Optional[User], db_session: DBS
             "clearMissionIds": cleared,
             "stageSkip": skip,
         },
-        campaigns=[r["campaignId"] for r in gevents.active_campaigns() if gevents.campaign_applies(r, stage_id)],
+        campaigns=_stage_campaigns(stage_id),
         supportUsers=_chosen_supporters(db_session, user, request_data, friend_points=not resume),
     )
 
@@ -1425,6 +1574,7 @@ def _play_timezones(user: Optional[User]) -> list:
     return [int(x) for x in (user.play_timezones or "").split(",") if x] if user else []
 
 
+# 2026-12-25 new: mvpCount from users.mvp_count
 def _user_detail(user: Optional[User]) -> dict:
     return {
         "level": _lux_rank(user),
@@ -1437,7 +1587,8 @@ def _user_detail(user: Optional[User]) -> dict:
         "maxDeckCost": _get_player_stats(_lux_rank(user)).get("cost", 42) + ((user.deck_cost_prize or 0) if user else 0),
         "playTimezones": _play_timezones(user),
         "playFrequently": (user.play_frequently or 0) if user else 0, "partyId": _party_id(user), "unionId": user.union_id if user else 1,
-        "maxMedal": _max_medal(user), "mvpCount": 0, "equipCoordinateNo": _equip_coordinate(user),
+        "maxMedal": _max_medal(user), "mvpCount": int(user.mvp_count or 0) if user else 0,
+        "equipCoordinateNo": _equip_coordinate(user),
         "lastClearStageId": user.last_clear_stage_id if user else 0,
         "lastPlayNormalSphereBoardId": 0, "lastPlayStageSphereBoardId": 0,
         "lastPlayRaidSphereBoardId": 0, "lastPlayColosseumSphereBoardId": 0,
@@ -1462,7 +1613,7 @@ def _stage_resumption(user=None, db_session=None) -> dict:
     return out
 
 
-# 2026-12-25 untested: no open quest -> empty clear, reply via _stage_clear_reply
+# 2026-12-25 untested: no open quest -> empty clear, reply via _stage_clear_reply; new: reward / mission medals keep their skill, profile counters
 @register(106)  # POST /stage/clear
 def handle_stage_clear(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # The clear request has no stageId: it is the stage /stage/start (103) opened. Each start counts one clear;
@@ -1486,24 +1637,29 @@ def handle_stage_clear(request_data: dict, user: Optional[User], db_session: DBS
         lux = request_data.get("getPoint", {}).get("lux", 0)
         rec["luxRecord"] = max(rec["luxRecord"], lux)
         row = gstate.stage_row(stage_id) or {}
-        rewards = []
+        rewards = []           # (type, id, num, rewardkind, (skillType, skillId, skillLv))
         if first_clear:
             for k in range(row.get("validClearGetItem", 0)):
-                rewards.append((row["clearGetItemType"][k], row["clearGetItemId"][k], row["clearGetItemNum"][k], 1))
+                rewards.append((row["clearGetItemType"][k], row["clearGetItemId"][k], row["clearGetItemNum"][k], 1,
+                                _row_skill(row, ("clearGetAssignSkillType", "clearGetAssignSkillId",
+                                                 "clearGetAssignSkillLv"), k)))
         for mid in request_data.get("clearMissionIds", []):
             if mid not in rec["clearMissionIds"] and 1 <= mid <= row.get("validSubmission", 0):
                 rec["clearMissionIds"].append(mid)
+                gstate.record(st, "challengeClear")
                 k = mid - 1
                 rewards.append((row["submissionRewardType"][k], row["submissionItemId"][k], row["submissionItemNum"][k],
-                                2))
+                                2, _row_skill(row, ("submissionSkillType", "submissionSkillId", "submissionSkillLv"), k)))
         rec["clearMissionIds"].sort()
         for m in request_data.get("getMaterials", []):
             gstate.add_material(st, m["materialId"], m.get("number", 1))
+            gstate.record(st, "getMaterial", m.get("number", 1))
+        _record_clear(st, request_data)
         new_medals += _grant_drops(user, st, stage_id, request_data)
         _store_burst(st, request_data.get("burst"))
         reward_medals = []      # StageClear::Reward {rewardkind, userMedalId, display} per new medal
-        for rtype, rid, num, kind in rewards:
-            got = _grant(user, st, rtype, rid, num)
+        for rtype, rid, num, kind, skill in rewards:
+            got = _grant(user, st, rtype, rid, num, skill)
             new_medals += got
             reward_medals += [{"rewardkind": kind, "userMedalId": m["userMedalId"], "display": 1} for m in got]
         # stage master clearGetTitle (validClearGetTitle): no-op when already owned, so a clear made before
@@ -1512,6 +1668,7 @@ def handle_stage_clear(request_data: dict, user: Optional[User], db_session: DBS
             logger.info("  TITLE %s (clearGetTitle)", row.get("clearGetTitle"))
         new_titles = gstate.titles_since(st, title_mark)
         materials = gstate.materials_list(st)
+        skills = gstate.skills_of(st, new_medals)
         # Raid boss discovery (KHUX Wiki "Raid Boss" + talk page): a boss appears after the player has defeated
         # ~75 enemies (68-82, rolled per cycle; GUESS: R1 for the exact range), on a stage with raidBoss (a
         # raidSetting id) and no own boss up; which boss = the stage's raidSetting (the last quest cleared).
@@ -1564,12 +1721,30 @@ def handle_stage_clear(request_data: dict, user: Optional[User], db_session: DBS
         if stage_id in gstate.story_order():
             user.last_clear_stage_id = max(user.last_clear_stage_id or 0, stage_id)
         db_session.add(user)
-    return _stage_clear_reply(user, db_session, reward_medals, first_clear, materials, new_medals, new_titles)
+    return _stage_clear_reply(user, db_session, reward_medals, first_clear, materials, new_medals, new_titles, skills)
 
 
-# 2026-12-25 untested: new: shared 106 reply builder
+# 2026-12-25 new: a reward row's skill triple at slot k (fields = its skillType / skillId / skillLv arrays)
+def _row_skill(row: dict, fields: tuple, k: int) -> tuple:
+    return tuple(((row.get(f) or []) + [0] * (k + 1))[k] for f in fields)
+
+
+# 2026-12-25 new: the quest result's profile counters
+def _record_clear(st: dict, request_data: dict) -> None:
+    gstate.record(st, "stageClear")
+    gstate.record(st, "dropEnemy", int(request_data.get("enemyDeadNumber", 0) or 0))
+    gstate.record(st, "dropMimic", int(request_data.get("mimicDeadNumber", 0) or 0))
+    gstate.record(st, "dropRareEnemy", int(request_data.get("rareEnemyDeadNumber", 0) or 0))
+    gstate.record(st, "openTreasure", len(request_data.get("getTreasures", []) or []))
+    gstate.record_best(st, "maxDamageOneTurn", int(request_data.get("maximumDamage", 0) or 0))
+    gp = request_data.get("getPoint") or {}
+    gstate.record(st, "getMoney", int(gp.get("money", 0) or 0))
+    gstate.record_best(st, "getLuxMax", int(gp.get("lux", 0) or 0))
+
+
+# 2026-12-25 untested: new: shared 106 reply builder; new: sends the new medals' skills
 def _stage_clear_reply(user: Optional[User], db_session: DBSession, reward_medals=(), first_clear=0, materials=(),
-                       new_medals=(), new_titles=()) -> dict:
+                       new_medals=(), new_titles=(), skills=()) -> dict:
     return build_response(user,
         userData={
             "userPoint": _user_point(user),
@@ -1584,7 +1759,7 @@ def _stage_clear_reply(user: Optional[User], db_session: DBSession, reward_medal
         firstClearFlag=first_clear,
         userMaterials=list(materials),
         userMedals=list(new_medals),
-        userSkills=[],
+        userSkills=list(skills),
         # newly obtained titles: StageClear::parse keeps them for SceneBattleResult's "title obtained" popup
         userTitles=list(new_titles),
         userKeyblades=_user_keyblades(user, db_session),
@@ -1596,22 +1771,31 @@ def _stage_clear_reply(user: Optional[User], db_session: DBSession, reward_medal
 _CLIENT_APPLIED_DROPS = {4, 8, 9, 11}
 
 
-def _grant_drops(user: Optional[User], st: dict, stage_id: int, request_data: dict) -> list:
+# Coliseum: 118 never reports the chests opened, so every chest rolled at 116 is paid at the clear (GUESS: C11).
+# Only the in-battle pickups (8 attack gauge, 9 HP) and Lux (in 118's own `lux`) are left to the client.
+_COLOSSEUM_CLIENT_APPLIED = {8, 9, 11}
+
+
+# 2026-12-25 new: dropped medals keep their skill; all_treasures pays every rolled chest (Coliseum)
+def _grant_drops(user: Optional[User], st: dict, stage_id: int, request_data: dict, all_treasures: bool = False) -> list:
     """Grant the rolled contents of the chests opened (getTreasures) and enemies defeated (getEnemyDropItems:
-    uniqueEnemyIds) during this quest. Returns new medals."""
+    uniqueEnemyIds) during this quest, or of every rolled chest when all_treasures. The roll is consumed either way,
+    so a second clear pays nothing. Returns new medals."""
     rolled = st.pop("stage_drops", None) or {}
     if rolled.get("stageId") != stage_id:
         return []
     got = []
+    skip_types = _COLOSSEUM_CLIENT_APPLIED if all_treasures else _CLIENT_APPLIED_DROPS
     for kind, key in (("treasures", "getTreasures"), ("enemies", "getEnemyDropItems")):
-        for uid in request_data.get(key, []):
+        uids = list(rolled.get(kind, {})) if all_treasures and kind == "treasures" else request_data.get(key, [])
+        for uid in uids:
             entry = rolled.get(kind, {}).get(str(uid))
             if not entry:
                 continue
-            for rtype, rid, num in stagemap.items(entry):
-                if rtype not in _CLIENT_APPLIED_DROPS:
+            for rtype, rid, num, skill in stagemap.items(entry):
+                if rtype not in skip_types:
                     logger.info("  DROP from %s %s", "chest" if kind == "treasures" else "enemy", uid)
-                    got += _grant(user, st, rtype, rid, num)
+                    got += _grant(user, st, rtype, rid, num, skill)
     return got
 
 
@@ -1625,18 +1809,25 @@ def _misc(misc_id: int, default: int) -> int:
     return next((m["value"] for m in MASTER_JSON_DATA.get("misc", []) if m.get("miscId") == misc_id), default)
 
 
-# 2026-12-25 untested: medal box overflow to presents, type 11 via _add_lux, types 12/24
-def _grant(user: Optional[User], st: dict, rtype: int, rid: int, num: int) -> list:
-    """Give a reward (stage first-clear / mission). Types per SceneUtil::setItemImageData; returns new medals."""
-    logger.info("  REWARD type=%s id=%s num=%s", rtype, rid, num)
+# 2026-12-25 new: medals carry the reward's skill; Munny / Avatar Coins count in the profile record
+def _grant(user: Optional[User], st: dict, rtype: int, rid: int, num: int, skill=None) -> list:
+    """Give a reward (stage first-clear / mission). Types per SceneUtil::setItemImageData; returns new medals.
+    skill = (skillType, skillId, skillLv) of a medal reward (gstate.assign_skill); the caller sends
+    gstate.skills_of(<new medals>) beside them."""
+    logger.info("  REWARD type=%s id=%s num=%s skill=%s", rtype, rid, num, skill)
     if rtype == gstate.ITEM_MEDAL:
         n = max(num, 1)
         if len(st["medals"]) + n > _max_medal(user):        # the medal box is full: kept in the present box (47)
-            add_present(st, rtype, rid, n, "Medal Box Full")
+            add_present(st, rtype, rid, n, "Medal Box Full", skill=skill)
             return []
-        return [gstate.add_medal(st, rid) for _ in range(n)]
+        return [gstate.add_medal(st, rid, skill) for _ in range(n)]
+    if rtype == 4:
+        gstate.record(st, "getMoney", num)
+    elif rtype == 14:
+        gstate.record(st, "getSpherePoint", num)
     if rtype == gstate.ITEM_MATERIAL:
         gstate.add_material(st, rid, num)
+        gstate.record(st, "getMaterial", num)
     elif rtype == gstate.ITEM_TITLE:
         # unique per player; the caller collects new ones with gstate.title_mark / titles_since
         if gstate.add_title(st, rid) is None:
@@ -1696,10 +1887,9 @@ def _store_burst(st: dict, burst) -> None:
             kb["burst"] = int(burst)
 
 
+# 2026-12-25 new: goes through state.remove_medals (skills too)
 def _remove_medals(st: dict, ids: set) -> None:
-    st["medals"] = [m for m in st["medals"] if m["userMedalId"] not in ids]
-    for kb in st["keyblades"]:
-        kb["deckMedals"] = [0 if mid in ids else mid for mid in kb["deckMedals"]]
+    gstate.remove_medals(st, ids)
 
 
 @register(44)  # POST /user/medal/lock
@@ -1717,6 +1907,7 @@ def handle_medal_lock(request_data: dict, user: Optional[User], db_session: DBSe
     return build_response(user, userMedals=changed)
 
 
+# 2026-12-25 new: profile counters
 @register(48)  # POST /user/material/sell
 def handle_material_sell(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {userMaterialId, number}; price = material.sell x number (SceneSellOutMaterialItem preview)
@@ -1727,7 +1918,10 @@ def handle_material_sell(request_data: dict, user: Optional[User], db_session: D
         num = min(num, have)
         st["materials"][str(umid)] = have - num
         row = {"userMaterialId": umid, "materialId": umid, "number": have - num}
-    price = _master_row("material", "materialId", umid).get("sell", 0) * num
+        price = _master_row("material", "materialId", umid).get("sell", 0) * num
+        gstate.record(st, "sellMaterial", price)
+        gstate.record(st, "sellMaterialCount", num)
+        gstate.record(st, "getMoney", price)
     if user:
         user.money += price
         db_session.add(user)
@@ -1735,6 +1929,7 @@ def handle_material_sell(request_data: dict, user: Optional[User], db_session: D
     return build_response(user, userData={"userPoint": _user_point(user)}, userMaterial=row)
 
 
+# 2026-12-25 new: sold medals' skills removed, profile counters
 @register(49)  # POST /user/medal/sell
 def handle_medal_sell(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {userMedalIds: [...]}. Price per SceneSaleMedal::updateSellInfo: munny = medal.sell +
@@ -1752,7 +1947,12 @@ def handle_medal_sell(request_data: dict, user: Optional[User], db_session: DBSe
             if cap >= 1 and m.get("burstUpperNumber", 0) == cap:
                 coins += row.get("sellSpherePoint", 0)
         sold_ids = [m["userMedalId"] for m in sold]
+        # their skills go too (49's userSkills are upserted, not removed, and 1.0.1 has no skill inventory)
         _remove_medals(st, set(sold_ids))
+        gstate.record(st, "sellMedal", munny)
+        gstate.record(st, "sellMedalCount", len(sold_ids))
+        gstate.record(st, "getMoney", munny)
+        gstate.record(st, "getSpherePoint", coins)
     if user:
         user.money += munny
         user.sphere_point = (user.sphere_point or 0) + coins
@@ -1782,7 +1982,7 @@ def handle_keyblade_burst_max(request_data: dict, user: Optional[User], db_sessi
     return build_response(user, userStone=_user_stone(user), userKeyblade=kb)
 
 
-# 2026-12-25 untested: unknown keyblade answers current state
+# 2026-12-25 untested: unknown keyblade answers current state; new: profile counters
 @register(52)  # POST /keyblade/enhance
 def handle_keyblade_enhance(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {userKeybladeId}. SceneDeckEdit::updateKeyBladePanel: needs needMaterialNum[i] of
@@ -1796,6 +1996,8 @@ def handle_keyblade_enhance(request_data: dict, user: Optional[User], db_session
         if kb and row.get("evolveId") and all(st["materials"].get(str(m), 0) >= n for m, n in need):
             for m, n in need:
                 st["materials"][str(m)] -= n
+            gstate.record(st, "keybladeEnhance")
+            gstate.record(st, "useMaterial", sum(n for _, n in need))
             logger.info("KEYBLADE ENHANCE: %s %s -> %s", kid, kb["keybladeId"], row["evolveId"])
             kb["keybladeId"] = row["evolveId"]
             kb["deckMedals"] = gstate.fit_deck(kb["deckMedals"], kb["keybladeId"])   # may gain slots
@@ -1805,7 +2007,7 @@ def handle_keyblade_enhance(request_data: dict, user: Optional[User], db_session
     return build_response(user, userKeyblades=keyblades, userMaterials=materials, userTitles=[])
 
 
-# 2026-12-25 untested: unknown base -> client_error (sessionTO)
+# 2026-12-25 untested: unknown base -> client_error (sessionTO); new: profile counter, medal copies keep their own skill list
 @register(54)  # POST /user/medal/evolve
 def handle_medal_evolve(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {baseUserMedalId, attachmentMedalIds}. SceneEvolveMedal::init: costs medal.evolveMoney, becomes
@@ -1818,7 +2020,7 @@ def handle_medal_evolve(request_data: dict, user: Optional[User], db_session: DB
         base = next((m for m in st["medals"] if m["userMedalId"] == base_id), None)
         if base is None:             # the client's list is out of step (54 is retryable: back to the title)
             return client_error(54, request_data, user, "That Medal is no longer available.")
-        before = dict(base)
+        before = _medal_copy(base)
         row = _master_row("medal", "medalId", base["medalId"])
         if row.get("evolveId"):
             # evolving resets the medal to LV 1 of its new cap (the client's Evolve preview shows LV 1/<new max>;
@@ -1828,10 +2030,12 @@ def handle_medal_evolve(request_data: dict, user: Optional[User], db_session: DB
             base["level"], base["exp"] = 1, 0
             _remove_medals(st, set(attach))
             cost = row.get("evolveMoney", 0)
+            gstate.record(st, "medalEvolveSuccess")
+            gstate.record(st, "useMoney", min(cost, user.money if user else 0))
         else:
             logger.warning("MEDAL EVOLVE refused: %s has no evolveId", base["medalId"])
             attach, cost = [], 0
-        after = dict(base)
+        after = _medal_copy(base)
     if user:
         user.money = max(0, user.money - cost)
         db_session.add(user)
@@ -1857,26 +2061,14 @@ def handle_stage_retire(request_data: dict, user: Optional[User], db_session: DB
                           userData={"stageResumption": _stage_resumption(user, db_session)})
 
 
-# UserProfile::Record::init needs all 53 keys (uint64); values are what we track, else 0.
-_RECORD_KEYS = (
-    "login continueLogin getMoney getSpherePoint useMoney sellMedal sellMedalCount sellMaterial sellMaterialCount "
-    "getKizunaPoint useKizunaPoint zukanMedal yamiSpeedZukan yamiPowerZukan yamiMagicZukan hikariSpeedZukan "
-    "hikariPowerZukan hikariMagicZukan getMedal medalEnhanceSuccess medalEnhanceBigSuccess medalEnhanceGreatSuccess "
-    "medalEvolveSuccess keybladeEnhance useMaterial kizunaDraw raiseDraw getStar1Medal getStar2Medal getStar3Medal "
-    "getStar4Medal getStar5Medal getStar6Medal stageClear challengeClear dropEnemy dropMimic dropRareEnemy "
-    "bossBattleJoinMe bossBattleJoinOther dropBoss getLux getLuxMax dropParts maxDamageOneTurn openTreasure "
-    "getMaterial openAllSphere openGrid unionPersonalRankingHighest unionPartyRankingHighest "
-    "totalPersonalRankingHighest colosseumRankingHighest").split()
+# 2026-12-25 new: the Lux ranking place among this server's players (total Lux; 0 = no Lux yet)
+def _lux_place(db_session: DBSession, target: Optional[User]) -> int:
+    if target is None or not (target.total_lux or 0):
+        return 0
+    return db_session.query(User).filter(User.total_lux > (target.total_lux or 0)).count() + 1
 
 
-def _user_record(user: Optional[User], st: dict) -> dict:
-    rec = dict.fromkeys(_RECORD_KEYS, 0)
-    if user:
-        rec.update(login=1, continueLogin=1, getMoney=max(user.money or 0, 0), getLux=user.total_lux or 0,
-                   getMedal=len(st.get("medals", [])), stageClear=sum(r.get("clears", 0) for r in st.get("stages", {}).values()))
-    return rec
-
-
+# 2026-12-25 new: deck medals' skills, 53 counters, Lux place, linkPlatformId
 @register(4)  # GET /user/profile (AvatarInfoDialog: tapping an avatar)
 def handle_user_profile(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {userId, platformType}; response = UserProfile::parse: userData.{user, userDetail, userPoint,
@@ -1893,16 +2085,17 @@ def handle_user_profile(request_data: dict, user: Optional[User], db_session: DB
               "burst": 0, "totalAttack": 0, "totalDefense": 0, "isFavorite": 1, "getDatetime": now}
         uid, name, detail, point = _SORA_SUPPORT_ID, "Sora", _user_detail(None), _user_point(None)
         detail = dict(detail, level=sora["level"], luxRank=sora["level"])
-        medals, avatar, record = [sora["userMedal"]], _user_avatar(None), _user_record(None, {})
-        comment, gender = "", 0
+        medals, avatar, record = [sora["userMedal"]], _user_avatar(None), gstate.user_record({})
+        comment, gender, skills, link_id = "", 0, [], ""
     else:
         st = gstate.load(target, db_session)
         kb = next((k for k in st["keyblades"] if k.get("isFavorite")), st["keyblades"][0])
         deck = set(kb["deckMedals"])
         uid, name, detail, point = target.id, target.user_name or "Player", _user_detail(target), _user_point(target)
         medals = [m for m in st["medals"] if m["userMedalId"] in deck]
-        avatar, record = _user_avatar(target), _user_record(target, st)
+        avatar, record = _user_avatar(target), gstate.user_record(st, target)
         comment, gender = target.comment or "", target.gender or 0
+        skills, link_id = gstate.skills_of(st, medals), glink.platform_id(db_session, target.id)
     return build_response(user,
         userData={
             "user": {"userId": uid, "nativeUserId": uid, "platformId": 2, "userName": name, "gender": gender,
@@ -1911,16 +2104,19 @@ def handle_user_profile(request_data: dict, user: Optional[User], db_session: DB
                      "fleezedDatetime": "2000-01-01 00:00:00"},
             "userDetail": detail, "userPoint": point, "lastActionDatetime": _last_action(target) if target else now,
         },
-        userMedals=medals, userSkills=[], userAvatar=avatar, userKeyblade=kb, userRecord=record,
-        userRanking={"lux": point.get("totalLux", 0), "rank": 0}, linkPlatformId="",
+        userMedals=medals, userSkills=skills, userAvatar=avatar, userKeyblade=kb, userRecord=record,
+        userRanking={"lux": point.get("totalLux", 0), "rank": _lux_place(db_session, target)}, linkPlatformId=link_id,
         # UserProfile::parse requires "party" when userDetail.partyId != 0
         **({"party": gparty.party_obj(db_session, db_session.get(Party, detail["partyId"]))}
            if detail.get("partyId") and db_session.get(Party, detail["partyId"]) else {}),
     )
 
 
+# 2026-12-25 new: hides the server-side skill of a medal present
 def _present_list(st: dict) -> list:
-    return sorted(st.get("presents", []), key=lambda x: x["userPresentId"])
+    """The box as the client reads it (a medal's skill is kept server-side only)."""
+    return [{k: v for k, v in p.items() if k != "skill"}
+            for p in sorted(st.get("presents", []), key=lambda x: x["userPresentId"])]
 
 
 @register(18)  # GET /user/present (present box)
@@ -1933,7 +2129,9 @@ def handle_user_present(request_data: dict, user: Optional[User], db_session: DB
         "userPresentDatas": presents, "presentCount": len(presents), "presentCountMax": 999})
 
 
-def add_present(st: dict, rtype: int, rid: int, num: int, comment: str, limit: str = "0000-00-00 00:00:00") -> dict:
+# 2026-12-25 new: keeps a medal reward's skill with the present
+def add_present(st: dict, rtype: int, rid: int, num: int, comment: str, limit: str = "0000-00-00 00:00:00",
+                skill=None) -> dict:
     """Put an item in the player's present box (resourceType = item type: 2 Jewel, 3 Medal, 4 Munny, ...)."""
     st.setdefault("presents", [])
     pid = st.get("next_present", 1)
@@ -1941,11 +2139,13 @@ def add_present(st: dict, rtype: int, rid: int, num: int, comment: str, limit: s
     pr = {"userPresentId": pid, "resourceType": rtype, "resourceId": rid, "number": num,
           "limitDatetime": limit, "comment": comment,
           "created": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())}
+    if skill and rtype == gstate.ITEM_MEDAL:
+        pr["skill"] = list(skill)
     st["presents"].append(pr)
     return pr
 
 
-# 2026-12-25 untested: new items via state.granted_since
+# 2026-12-25 untested: new items via state.granted_since; new: medal presents keep their skill
 @register(47)  # POST /user/present/receive
 def handle_present_receive(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {receivePresentIds: [...]} (one, or every listed id for "receive all").
@@ -1956,23 +2156,24 @@ def handle_present_receive(request_data: dict, user: Optional[User], db_session:
     with gstate.State(user, db_session) as st:
         mark = gstate.grant_mark(st)
         new_medals, kept = [], []
-        for pr in _present_list(st):
+        for pr in sorted(st.get("presents", []), key=lambda x: x["userPresentId"]):
             if pr["userPresentId"] not in ids:
                 kept.append(pr)
                 continue
             if pr["resourceType"] == gstate.ITEM_MEDAL and len(st["medals"]) + pr["number"] > _max_medal(user):
                 kept.append(pr)                     # medal box full
                 continue
-            new_medals += _grant(user, st, pr["resourceType"], pr["resourceId"], pr["number"])
+            new_medals += _grant(user, st, pr["resourceType"], pr["resourceId"], pr["number"], pr.get("skill"))
         st["presents"] = kept
         granted = gstate.granted_since(st, mark)
         materials = gstate.materials_list(st)
+        skills = gstate.skills_of(st, new_medals)
     if user:
         db_session.add(user)
     logger.info("PRESENT RECEIVE: %s -> %d left", sorted(ids), len(kept))
     return build_response(user,
         userData={"userPoint": _user_point(user)}, userStone=_user_stone(user),
-        userMaterials=materials, userMedals=new_medals, userSkills=[], **granted,
+        userMaterials=materials, userMedals=new_medals, userSkills=skills, **granted,
         lastUserPresentIds=[pr["userPresentId"] for pr in kept])
 
 
@@ -1997,15 +2198,36 @@ def handle_user_option_update(request_data: dict, user: Optional[User], db_sessi
     return build_response(user, userOption=_user_option(user, db_session))
 
 
+# --------------------------------------------------------------------------- account link (link.py)
+# Facebook only (platformType 1); the buttons show only with functionFlags 0x200 (link) / 0x10 (take-over).
+# 2026-12-25 new: the account's link
 @register(140)  # GET /user/link
 def handle_user_link(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, linkInfos=[])
+    # linkInfos [{platformType, linkPlatformId}]; the client always continues with 17
+    return build_response(user, linkInfos=glink.infos(db_session, user.id) if user else [])
 
 
-# 2026-12-25 untested: new: 141 answers an error
-@register(141)  # PUT /user/link {accessToken, platformType}: no social networks here (141 is not retryable)
+# 2026-12-25 new: links the credential to the account
+@register(141)  # PUT /user/link {accessToken, platformType} (not retryable)
 def handle_user_link_update(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_error(user, "Account linking is not available.")
+    # reply {platformType, linkPlatformId} at the ROOT (stored into the link map 140 loaded); the Facebook button
+    # then reads "log out"
+    if not user:
+        return build_error(user, "Account linking is not available.")
+    try:
+        row = glink.link(db_session, user, request_data.get("accessToken"), request_data.get("platformType"))
+    except glink.LinkError as e:
+        return build_error(user, str(e))
+    logger.info("ACCOUNT LINK: user %s -> %s", user.id, row.link_platform_id)
+    return build_response(user, platformType=row.platform_type, linkPlatformId=row.link_platform_id)
+
+
+# 2026-12-25 new: removes the account's link
+@register(142)  # DELETE /user/link {accessToken, platformType} (not retryable): ret only; the client logs out
+def handle_user_link_delete(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    if user and glink.unlink(db_session, user):
+        logger.info("ACCOUNT UNLINK: user %s", user.id)
+    return build_response(user)
 
 
 # ---------------------------------------------------------------------------
@@ -2026,8 +2248,14 @@ def handle_user(request_data: dict, user: Optional[User], db_session: DBSession)
     )
 
 
+# 2026-12-25 new: logs the client's integrity report
 @register(2)  # GET /user/start
 def handle_user_start(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    # the login chain's first step: the request is the client's anti-tamper report (home / comment / groups /
+    # shell); nothing is read from the reply. Logged only.
+    report = {k: request_data.get(k) for k in ("home", "comment", "groups", "shell") if k in request_data}
+    if report:
+        logger.info("USER START report (user %s): %s", user.id if user else None, str(report)[:500])
     return build_response(user)
 
 
@@ -2061,37 +2289,73 @@ def handle_need_url(request_data: dict, user: Optional[User], db_session: DBSess
     )
 
 
+# --------------------------------------------------------------------------- birthday / age (COPPA)
+# 2026-12-25 new: stores a birthday as "YYYY-MM" (any "YYYY-MM..." string; ignored when malformed)
+def _set_birthday(user: User, text) -> None:
+    import re
+    m = re.match(r"^\s*(\d{4})-(\d{1,2})", str(text or ""))
+    if m and 1 <= int(m.group(2)) <= 12:
+        user.birthday = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}"
+
+
+def _birthday(user: Optional[User]) -> Optional[tuple]:
+    try:
+        y, m = (user.birthday or "").split("-") if user else ("", "")
+        return int(y), int(m)
+    except ValueError:
+        return None
+
+
+# 2026-12-25 new: the player's age from the birthday (misc 902, the adult age 20, when unknown)
+def _age(user: Optional[User]) -> int:
+    ym = _birthday(user)
+    if not ym:
+        return _misc(902, 20)
+    now = datetime.now()
+    return max(now.year - ym[0] - (1 if now.month < ym[1] else 0), 0)
+
+
+# 2026-12-25 new: paymentInfo for 22 / 73
+def _payment_info(user: Optional[User]) -> dict:
+    """{cesaLimitAge: age, chargeMoneyThisMonth: billed, lastchargeMoneyThisMonth: remaining}. At 19 or under the
+    Jewel shop shows "billed this month" and "monthly limit" (remaining + billed); display only. Nothing is billed
+    (purchases are free); the limit is misc 903 under misc 901, misc 904 under misc 902, else none."""
+    age = _age(user)
+    remaining = _misc(903, 5000) if age < _misc(901, 16) else _misc(904, 30000) if age < _misc(902, 20) else 0
+    return {"cesaLimitAge": age, "chargeMoneyThisMonth": 0, "lastchargeMoneyThisMonth": remaining}
+
+
+# 2026-12-25 new: age-based paymentInfo
 @register(22)  # GET /payment/info (opened by the Jewels button)
 def handle_payment_info(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # verifyResponse case 22: PaymentInfo::parse (paymentInfo {cesaLimitAge, chargeMoneyThisMonth,
     # lastchargeMoneyThisMonth}, all ints) then SystemNeedUrl::parse (same keys as action 23).
-    # No real money on the private server: nothing charged; cesaLimitAge 20 = adult bracket (misc COPPA_ADULT_AGE).
     base = "http://api.sp.kingdomhearts.com"
     return build_response(user,
-        paymentInfo={"cesaLimitAge": 20, "chargeMoneyThisMonth": 0, "lastchargeMoneyThisMonth": 0},
+        paymentInfo=_payment_info(user),
         support=base, register=base, update=base, help=base,
         staff=base, agreement=f"{base}/agreement", license=f"{base}/agreement",
         shikin=base, tokutei=base, store=base,
     )
 
 
+# 2026-12-25 new: values from the misc table
 @register(24)  # GET /system/coppa — sent BEFORE master data download; misc IDs inline
 def handle_coppa(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user,
-        misc={
-            Misc.TUTORIAL_DOWNLOAD_JEWEL_REWARD: 300,
-            Misc.COPPA_MIN_AGE: 13,
-            Misc.COPPA_UNDERAGE_UPPER: 16,
-            Misc.COPPA_ADULT_AGE: 20,
-            Misc.COPPA_PURCHASE_LIMIT_MINOR: 5000,
-            Misc.COPPA_PURCHASE_LIMIT_TEEN: 30000,
-            Misc.COPPA_YEAR_PICKER_START: 1910,
-            Misc.COPPA_YEAR_PICKER_END: datetime.now().year - Misc.COPPA_MIN_AGE,
-            # 907 != 0 skips the birthday input of a new account (SceneBirthRegister::changeSceneLayer);
-            # KHUX_MISC_907=0 shows it (to test the birthday popup)
-            Misc.COPPA_UNKNOWN_907: int(os.environ.get("KHUX_MISC_907", "30")),
-        },
-    )
+    # misc 116 (tutorial download Jewels), 900-904 (age rows / monthly limits), 905-906 (the year list), 907 (!= 0
+    # SKIPS the birthday screen of a new account, 0 shows it: SceneBirthRegister; the data's 30 skips it, as the
+    # original build did), from the game's misc table. Exception: 906 (the last year in the list, 2016 in the data)
+    # is the current year, so today's players can pick their real year.
+    # KHUX_MISC_907 overrides 907 (KHUX_MISC_907=0 shows the birthday screen).
+    ids = (Misc.TUTORIAL_DOWNLOAD_JEWEL_REWARD, Misc.COPPA_MIN_AGE, Misc.COPPA_UNDERAGE_UPPER, Misc.COPPA_ADULT_AGE,
+           Misc.COPPA_PURCHASE_LIMIT_MINOR, Misc.COPPA_PURCHASE_LIMIT_TEEN, Misc.COPPA_YEAR_PICKER_START,
+           Misc.COPPA_YEAR_PICKER_END, Misc.COPPA_UNKNOWN_907)
+    defaults = (300, 13, 16, 20, 5000, 30000, 1910, 2016, 30)
+    misc = {k: max(int(_misc(int(k), d)), 0) for k, d in zip(ids, defaults)}
+    misc[Misc.COPPA_YEAR_PICKER_END] = datetime.now().year
+    if os.environ.get("KHUX_MISC_907") is not None:
+        misc[Misc.COPPA_UNKNOWN_907] = int(os.environ["KHUX_MISC_907"])
+    return build_response(user, misc=misc)
 
 
 @register(25)  # GET /system/master
@@ -2216,6 +2480,31 @@ _hash_thread = threading.Thread(target=_prehash_resources, daemon=True)
 _hash_thread.start()
 
 
+# 2026-12-25 new: one resource version (data pieces + index) for 26 / 27, shared from 26's old body
+def _resource_version(data_path: str, data_url: str, index_path: str, index_url: str) -> dict:
+    """{data: [{url, md5, size}] in RESOURCE_CHUNK_SIZE pieces (?offset=&size=), index: [{url, md5, size}]}."""
+    file_size = os.path.getsize(data_path)
+    mtime = os.path.getmtime(data_path)
+    data_chunks = []
+    offset = 0
+    while offset < file_size:
+        end = min(offset + RESOURCE_CHUNK_SIZE, file_size)
+        cache_key = f"{data_path}:{mtime}:{offset}:{end}"
+        with _resource_md5_lock:
+            md5 = _resource_md5_cache.get(cache_key, "")
+        if not md5:
+            _hash_resource_chunk(data_path, offset, end)
+            with _resource_md5_lock:
+                md5 = _resource_md5_cache.get(cache_key, "")
+        data_chunks.append({"url": f"{data_url}?offset={offset}&size={end - offset}", "md5": md5,
+                            "size": end - offset})
+        offset = end
+    return {"revision": 1, "data": data_chunks,
+            "index": [{"url": index_url, "md5": _resource_md5(index_path), "size": os.path.getsize(index_path),
+                       "revision": 1}]}
+
+
+# 2026-12-25 new: versions built by _resource_version
 @register(26)  # GET /system/resource
 def handle_resource(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     base_url = "http://api.sp.kingdomhearts.com/data/resource"
@@ -2225,36 +2514,7 @@ def handle_resource(request_data: dict, user: Optional[User], db_session: DBSess
     misc_png = os.path.join(repo_dir, "validate_data", "misc.png") if repo_dir else ""
     versions = []
     if os.path.isfile(misc_mp4) and misc_png and os.path.isfile(misc_png):
-        file_size = os.path.getsize(misc_mp4)
-        mtime = os.path.getmtime(misc_mp4)
-        data_chunks = []
-        offset = 0
-        while offset < file_size:
-            end = min(offset + RESOURCE_CHUNK_SIZE, file_size)
-            chunk_size = end - offset
-            cache_key = f"{misc_mp4}:{mtime}:{offset}:{end}"
-            with _resource_md5_lock:
-                md5 = _resource_md5_cache.get(cache_key, "")
-            if not md5:
-                _hash_resource_chunk(misc_mp4, offset, end)
-                with _resource_md5_lock:
-                    md5 = _resource_md5_cache.get(cache_key, "")
-            data_chunks.append({
-                "url": f"{base_url}/misc.mp4?offset={offset}&size={chunk_size}",
-                "md5": md5,
-                "size": chunk_size,
-            })
-            offset = end
-        versions.append({
-            "revision": 1,
-            "data": data_chunks,
-            "index": [{
-                "url": f"{base_url}/misc.png",
-                "md5": _resource_md5(misc_png),
-                "size": os.path.getsize(misc_png),
-                "revision": 1,
-            }],
-        })
+        versions.append(_resource_version(misc_mp4, f"{base_url}/misc.mp4", misc_png, f"{base_url}/misc.png"))
     logger.info("RESOURCE: serving %d data chunks + index", len(versions[0]["data"]) if versions else 0)
     # ResourceInfo::init ignores each entry's "revision": the client numbers the entries minVersion,
     # minVersion+1, ... and saves minVersion + len(versions) - 1 as its resource revision. That must equal
@@ -2294,10 +2554,14 @@ def handle_tutorial_user_create(request_data: dict, user: Optional[User], db_ses
     )
 
 
-@register(28)  # GET /system/information/list
+# 2026-12-25 new: the notice list page of the requested category
+@register(28)  # POST /system/information/list {type} (not sent by 1.0.1)
 def handle_information_list(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    # SystemInformationList::parse reads only a top-level viewUrl (the 1.0.1 client never calls this action)
-    return build_response(user, viewUrl="http://api.sp.kingdomhearts.com/information/list")
+    # SystemInformationList::parse reads only a top-level viewUrl; type = a notice category (information.CATEGORIES)
+    from .information import CATEGORIES
+    cat = _as_int(request_data.get("type"), 0)
+    url = "http://api.sp.kingdomhearts.com/information/list"
+    return build_response(user, viewUrl=f"{url}?cat={cat}" if cat in CATEGORIES else url)
 
 
 @register(29)  # GET /system/information/list/151203
@@ -2311,10 +2575,13 @@ def handle_information_popups(request_data: dict, user: Optional[User], db_sessi
     return build_response(user, popUpViewUrl=popups)
 
 
-@register(30)  # GET /system/information/detail
+# 2026-12-25 new: a notice's body
+@register(30)  # POST /system/information/detail {infoId} (not sent by 1.0.1)
 def handle_information_detail(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    # verifyResponse case 30 reads a top-level infoBody string (the 1.0.1 client never calls this action)
-    return build_response(user, infoBody="")
+    # verifyResponse case 30 reads a top-level infoBody string
+    info_id = _as_int(request_data.get("infoId"), 0)
+    notice = next((n for n in NOTICES if n["id"] == info_id), None)
+    return build_response(user, infoBody=notice["body"].strip() if notice else "")
 
 
 @register(131)  # GET /campaign
@@ -2352,22 +2619,27 @@ def _spend_jewels(user: Optional[User], cost: int) -> bool:
     return True
 
 
-# sphereMasu.rewardSelect values that are not item types (SphereUI::openPopUpcommon texts): 0 skill
-# (TextData 103400044 "Skill"; also a medal node with medalCategory != 0, SphereUI::load_board), 12 Max HP
+# sphereMasu.rewardSelect values that are not item types (SphereUI::openPopUpcommon texts): 12 Max HP
 # (103400017 "Max HP increased by %d!"), 21 Max AP (103400018), 22 Keyblade cost capacity (103400019). The rest
 # are item types: 3 medal, 5 material, 7 title, 13 keyblade, 18 / 23 avatar set, 19 / 20 avatar parts.
-_MASU_SKILL, _MASU_MAX_HP, _MASU_MAX_AP, _MASU_DECK_COST = 0, 12, 21, 22
+# Skill nodes are medal nodes with rewardExpand 3: the medal (the Scrooge carriers 9012x) comes with skill
+# rewardExpandId at level medalCategory (SphereIncentive names the skill from rewardExpandId); fusing it in with
+# the overwrite on gives the base its skill (53).
+_MASU_MAX_HP, _MASU_MAX_AP, _MASU_DECK_COST = 12, 21, 22
+_MASU_EXPAND_SKILL = 3
 
 
+# 2026-12-25 new: skill-carrier medal nodes give the medal with its skill
 def _apply_masu_reward(user: Optional[User], st: dict, masu: dict, idx: int) -> list:
     """Grant node idx (0-based) of a board's sphereMasu row. Returns new medals."""
     def col(name):
         values = masu.get(name) or []
         return values[idx] if 0 <= idx < len(values) else 0
     kind, rid, value = col("rewardSelect"), col("rewardId"), col("rewardValue")
-    if kind == gstate.ITEM_MEDAL and col("medalCategory"):
-        kind = _MASU_SKILL
-    logger.info("  NODE %d: reward %s id=%s value=%s", idx + 1, kind, rid, value)
+    skill = None
+    if kind == gstate.ITEM_MEDAL and col("rewardExpand") == _MASU_EXPAND_SKILL and col("rewardExpandId"):
+        skill = (gstate.SKILL_FIXED, col("rewardExpandId"), max(col("medalCategory"), 1))
+    logger.info("  NODE %d: reward %s id=%s value=%s skill=%s", idx + 1, kind, rid, value, skill)
     if kind == _MASU_MAX_HP:
         if user:
             user.hp_prize = (user.hp_prize or 0) + value
@@ -2377,11 +2649,8 @@ def _apply_masu_reward(user: Optional[User], st: dict, masu: dict, idx: int) -> 
     elif kind == _MASU_DECK_COST:
         if user:
             user.deck_cost_prize = (user.deck_cost_prize or 0) + value
-    elif kind == _MASU_SKILL:
-        if rid:
-            logger.warning("  skill node (skill %s) not granted: no skill store yet", rid)
-    else:
-        return _grant(user, st, kind, rid, max(value, 1))
+    elif kind:
+        return _grant(user, st, kind, rid, max(value, 1), skill)
     return []
 
 
@@ -2410,7 +2679,7 @@ def handle_sphere_check(request_data: dict, user: Optional[User], db_session: DB
     )
 
 
-# 2026-12-25 untested: new items via state.granted_since
+# 2026-12-25 untested: new items via state.granted_since; new: sends the new medals' skills
 @register(42)  # POST /user/sphere/update
 def handle_sphere_update(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {sphereBoardId, releaseMasuId} (APIManager::executeUserSphereUpdate sends only the first node of
@@ -2462,12 +2731,13 @@ def handle_sphere_update(request_data: dict, user: Optional[User], db_session: D
         boards = [dict(rec, unlockMasuIds=list(rec["unlockMasuIds"]))] if rec else []
         materials = gstate.materials_list(st)
         granted = dict(gstate.granted_since(st, mark), userKeyblades=st["keyblades"])
+        skills = gstate.skills_of(st, new_medals)
     if user:
         db_session.add(user)
     return build_response(user,
         userData={"userPoint": _user_point(user), "userDetail": _user_detail(user)},
         userSphere=_user_sphere(boards),
-        userMaterials=materials, userMedals=new_medals, userSkills=[], **granted,
+        userMaterials=materials, userMedals=new_medals, userSkills=skills, **granted,
     )
 
 
@@ -2517,6 +2787,15 @@ def _ticker_texts() -> list:
         return []
 
 
+# 2026-12-25 new: reads a one-shot flag from the player's state and clears it
+def _take_flag(user: Optional[User], db_session: DBSession, key: str) -> int:
+    if not user:
+        return 0
+    with gstate.State(user, db_session) as st:
+        return int(st.pop(key, 0) or 0)
+
+
+# 2026-12-25 new: isChangeCoordinate from the avatar link
 @register(56)  # GET /mypage
 def handle_mypage(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     return build_response(user,
@@ -2525,7 +2804,8 @@ def handle_mypage(request_data: dict, user: Optional[User], db_session: DBSessio
         openBanners=[{"type": 1, "id": r["eventStageId"], "limitDate": gparty.fmt_local(end - timedelta(seconds=1))}
                      for cat in (2, 1) for r, _, end, lock in gevents.active(cat) if r.get("mypageBanner") and not lock],
         userPresentCount=len(gstate.load(user, db_session).get("presents", [])) if user else 0,
-        isChangeCoordinate=0,
+        # 1 refreshes the header avatar and opens the "linkage avatar" popup (avatar link, 134): sent once
+        isChangeCoordinate=_take_flag(user, db_session, "coordinate_changed"),
         # a flag per ranking with an undelivered result: MyPage then calls 130 for it and shows the popups
         rankingRewards=_ranking_flags(user, db_session),
         # the dated seasonal backgrounds (151211 Christmas 2015, 160111 New Year 2016, ...) have no art
@@ -2558,6 +2838,7 @@ def handle_colosseum_reward_list(request_data: dict, user: Optional[User], db_se
     return build_response(user, getRewardRankIds=got)
 
 
+# 2026-12-25 new: campaigns of the round's stage
 @register(116)  # POST /colosseum/start {rank, stageCount, stageId, userKeybladeId}
 def handle_colosseum_start(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # UserPoint + Colosseum::parse(doc, 1) (info + userColosseum) + ColosseumStart::parse (userTreasures[],
@@ -2566,17 +2847,28 @@ def handle_colosseum_start(request_data: dict, user: Optional[User], db_session:
     logger.info("COLOSSEUM START: %s", request_data)
     start = {"rank": int(request_data.get("rank", 1)), "stageCount": int(request_data.get("stageCount", 1)),
              "stageId": int(request_data.get("stageId", 0)), "userKeybladeId": int(request_data.get("userKeybladeId", 1))}
+    # Coliseum chests (from the round's map file) take their prizes from userTreasures by uniqueTreasureId
+    # (StageUtil::getTreasurePrizes, playStyle 1), same element as 103's: rolled here. 118 does not say which were
+    # opened, so all of them are paid at the clear. No entry = an empty chest.
+    drops = stagemap.roll_stage(start["stageId"], medal_power=_campaign_power(1, start["stageId"]))
     with gstate.State(user, db_session) as st:
         rec = gcol.progress(st)
         rec["pending"] = start
         st["stage_keyblade"] = start["userKeybladeId"]
-        st.pop("stage_drops", None)
+        st["stage_drops"] = {"stageId": start["stageId"], "treasures": drops["treasures"], "enemies": {}}
         uc = gcol.user_colosseum(rec)
     return build_response(user, userData={"userPoint": _user_point(user)},
                           colosseumInfo=gcol.info(), userColosseum=uc,
-                          userTreasures=[], startColosseumData=start, campaigns=[])
+                          userTreasures=_treasure_list(drops), startColosseumData=start,
+                          campaigns=_stage_campaigns(start["stageId"]))
 
 
+# 2026-12-25 new: StageStart::Treasure list of rolled chests (103 / 116)
+def _treasure_list(drops: dict) -> list:
+    return [{"uniqueTreasureId": int(uid), "dropItemTypeIds": e["drop"]} for uid, e in drops["treasures"].items()]
+
+
+# 2026-12-25 new: a retired round's chests are dropped
 @register(117)  # POST /colosseum/retire {burst}
 def handle_colosseum_retire(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # same code as /stage/retire (case 104): userKeyblades[] + userData.stageResumption; progress unchanged
@@ -2584,10 +2876,12 @@ def handle_colosseum_retire(request_data: dict, user: Optional[User], db_session
     with gstate.State(user, db_session) as st:
         _store_burst(st, request_data.get("burst"))
         gcol.progress(st)["pending"] = None
+        st.pop("stage_drops", None)                  # the round's chests go unpaid
         keyblades = st["keyblades"]
     return build_response(user, userKeyblades=keyblades, userData={"stageResumption": _stage_resumption(user, db_session)})
 
 
+# 2026-12-25 new: reward medals keep their skill
 @register(118)  # POST /colosseum/clear
 def handle_colosseum_clear(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # UserPoint + UserDetail + ColosseumClear::parse (clearColosseums[] {rank, stageCount} - never empty: the
@@ -2599,7 +2893,7 @@ def handle_colosseum_clear(request_data: dict, user: Optional[User], db_session:
     with gstate.State(user, db_session) as st:
         title_mark = gstate.title_mark(st)
         rec = gcol.progress(st)
-        rec["pending"] = None
+        rec_pending, rec["pending"] = rec.get("pending"), None
         cleared, stage_rewards, rank_rewards = gcol.clear(rec, request_data.get("stageCount"), is_skip,
                                                           rank_cleared=request_data.get("rank"))
         logger.info("  credited %s round(s) %s%s -> now rank %s count %s%s", len(cleared), cleared,
@@ -2607,14 +2901,24 @@ def handle_colosseum_clear(request_data: dict, user: Optional[User], db_session:
                     f", rounds unlocked up to {rec['skip_to']}" if rec.get("skip_to") else "")
         for stage_reward in stage_rewards:           # skipped rounds pay their coins too (wiki)
             new_medals += _grant(user, st, stage_reward["stageRewardType"], stage_reward["stageRewardId"],
-                                 stage_reward["stageRewardNum"])
+                                 stage_reward["stageRewardNum"],
+                                 (stage_reward.get("stageRewardAssignType", 1), stage_reward.get("stageRewardSkillId", 0),
+                                  stage_reward.get("stageRewardSkillLv", 1)))
         for rank_reward in rank_rewards:
             for k in range(rank_reward.get("validReward", 0)):
                 new_medals += _grant(user, st, rank_reward["rewardType"][k], rank_reward["rewardId"][k],
-                                     rank_reward["rewardNum"][k])
+                                     rank_reward["rewardNum"][k],
+                                     _row_skill(rank_reward, ("rewardAssignType", "rewardSkillId", "rewardSkillLv"), k))
+        # the round's chests (rolled at 116): all paid when the clear names the pending round, isSkip or not
+        # (isSkip is the one-turn win of a fully fought round; skipped rounds send no 116 / 118) (GUESS: C11)
+        if rec_pending and (int(request_data.get("stageId", 0) or 0), int(request_data.get("stageCount", 0) or 0))                 == (rec_pending["stageId"], rec_pending["stageCount"]):
+            new_medals += _grant_drops(user, st, rec_pending["stageId"], request_data, all_treasures=True)
+        else:
+            st.pop("stage_drops", None)
         _store_burst(st, request_data.get("burst"))
         new_titles = gstate.titles_since(st, title_mark)
         materials = gstate.materials_list(st)
+        skills = gstate.skills_of(st, new_medals)
         rec_rank, rec_count = rec["rank"], max(rec["stageCount"], 1)
     if user:
         _add_lux(user, int(request_data.get("lux", 0)))      # GUESS: C5
@@ -2623,7 +2927,7 @@ def handle_colosseum_clear(request_data: dict, user: Optional[User], db_session:
         userData={"userPoint": _user_point(user), "userDetail": _user_detail(user),
                   "stageResumption": _stage_resumption(user, db_session)},
         clearColosseums=cleared or [{"rank": rec_rank, "stageCount": rec_count}],
-        userMaterials=materials, userMedals=new_medals, userSkills=[], userTitles=new_titles,
+        userMaterials=materials, userMedals=new_medals, userSkills=skills, userTitles=new_titles,
         userKeyblades=_user_keyblades(user, db_session))
 
 
@@ -2654,7 +2958,11 @@ def _ranking_flags(user: Optional[User], db_session: DBSession) -> dict:
     return flags
 
 
-# 2026-12-25 untested: root userData/userStone, filled item lists
+# ranking category -> the profile's best-place counter
+_RANK_RECORD = {granking.PARTY: "unionPartyRankingHighest", granking.COLISEUM: "colosseumRankingHighest"}
+
+
+# 2026-12-25 untested: root userData/userStone, filled item lists; new: preset skills on reward medals, best-place counters
 @register(130)  # GET /ranking/reward/check {type}
 def handle_ranking_reward_check(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # RankingReward::parse (0x4AD04C): lastRankingResults[] {lastRankingId, lastRank, lastUnionRank} (one popup
@@ -2680,10 +2988,12 @@ def handle_ranking_reward_check(request_data: dict, user: Optional[User], db_ses
                                 "lastUnionRank": r["unionRank"]})
                 if r.get("rewardId"):
                     reward_ids.append(r["rewardId"])
-                    for rtype_, rid, num, _skt, _ski, _skl in granking.reward_items(r["rewardId"]):
-                        medals += _grant(user, st, rtype_, rid, num)     # medal preset skills: not modelled
+                    for rtype_, rid, num, skt, ski, skl in granking.reward_items(r["rewardId"]):
+                        medals += _grant(user, st, rtype_, rid, num, (skt, ski, skl))
+                    gstate.record_rank(st, _RANK_RECORD.get(r["category"], "unionPersonalRankingHighest"), r["rank"])
             if results:
-                granted = {"userMedals": medals, "userSkills": [], "userMaterials": gstate.materials_list(st),
+                granted = {"userMedals": medals, "userSkills": gstate.skills_of(st, medals),
+                           "userMaterials": gstate.materials_list(st),
                            **gstate.granted_since(st, mark)}
     points = {}
     if results:
@@ -2876,12 +3186,16 @@ def handle_user_item(request_data: dict, user: Optional[User], db_session: DBSes
     return build_response(user)
 
 
+# 2026-12-25 new: the stored birthday (not sent by 1.0.1)
 @register(8)  # GET /user/birthday
-@register(40)  # POST /user/birthday/create {year, month}
+@register(40)  # POST /user/birthday/create {year "YYYY", month "MM"}
 def handle_user_birthday(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    # UserBirthday::parse: birthday int YYYYMM
-    y, m = int(request_data.get("year", 2000) or 2000), int(request_data.get("month", 1) or 1)
-    return build_response(user, birthday=y * 100 + m)
+    # UserBirthday::parse: birthday int MMDD (the day is not asked: 01)
+    if user and request_data.get("year") and request_data.get("month"):
+        _set_birthday(user, f"{request_data['year']}-{request_data['month']}")
+        db_session.add(user)
+    ym = _birthday(user)
+    return build_response(user, birthday=ym[1] * 100 + 1 if ym else 0)
 
 
 @register(19)  # GET /user/avatar {targetUserId}
@@ -2890,31 +3204,133 @@ def handle_user_avatar(request_data: dict, user: Optional[User], db_session: DBS
     return build_response(user, userAvatar=_user_avatar(target))
 
 
-@register(46)  # POST /medal/skill/update
+# Skill inventory actions (46 / 50 / 55): no 1.0.1 code sends them (no skill inventory screen); built to the
+# parser spec, not testable live. Prices and EXP are GUESS: SK2 / SK3.
+SKILL_SELL_PER_LV = 100          # Munny per skill level (the skill master has no price)
+SKILL_EVOLVE_BONUS = 100         # EXP a component adds on top of its own EXP
+SKILL_EVOLVE_COST_PER_LV = 100   # Munny per component x the base's level
+
+
+def _medal_by_id(st: dict, uid) -> Optional[dict]:
+    return next((m for m in st["medals"] if m["userMedalId"] == uid), None)
+
+
+# 2026-12-25 new: attach / detach skills on medals (not sent by 1.0.1)
+@register(46)  # POST /medal/skill/update {userMedals: [{userMedalId, userSkillIds}]}
 def handle_medal_skill_update(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, userMedals=[], userSkills=[])
+    # reply: userMedals and userSkills, both upserted. Each listed medal ends with exactly the listed skills (up to
+    # its skillSlot, at most 2); a skill taken from another medal leaves that one.
+    medals, skills = {}, {}
+    with gstate.State(user, db_session) as st:
+        for c in request_data.get("userMedals", []) or []:
+            medal = _medal_by_id(st, c.get("userMedalId"))
+            if medal is None:
+                continue
+            want = [gstate.find_skill(st, sid) for sid in dict.fromkeys(c.get("userSkillIds", []) or [])]
+            want = [s for s in want if s][:gstate.skill_slots(medal)]
+            for sid in list(medal.get("userSkills", [])):
+                s = gstate.find_skill(st, sid)
+                if s and s not in want:
+                    for m in gstate.attach_skill(st, s, None):
+                        medals[m["userMedalId"]] = m
+                    skills[s["userSkillId"]] = s
+            for s in want:
+                if s["userMedalId"] != medal["userMedalId"]:
+                    for m in gstate.attach_skill(st, s, medal):
+                        medals[m["userMedalId"]] = m
+                    skills[s["userSkillId"]] = s
+        out_m = [_medal_copy(m) for m in medals.values()]
+        out_s = [dict(s) for s in skills.values()]
+    return build_response(user, userMedals=out_m, userSkills=out_s)
 
 
-@register(50)  # POST /skill/sell
+# 2026-12-25 new: sells skills for Munny (not sent by 1.0.1)
+@register(50)  # POST /skill/sell {userSkillIds}
 def handle_skill_sell(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, userData={"userPoint": _user_point(user)}, userMedals=[], sellUserSkillIds=[])
+    # reply: userData.userPoint, userMedals (the carriers, without the sold ids), sellUserSkillIds (removed)
+    with gstate.State(user, db_session) as st:
+        sold = [s for s in (gstate.find_skill(st, sid) for sid in dict.fromkeys(request_data.get("userSkillIds", []) or []))
+                if s]
+        price = sum(SKILL_SELL_PER_LV * s["level"] for s in sold)
+        changed = [_medal_copy(m) for m in gstate.remove_skills(st, [s["userSkillId"] for s in sold])]
+        gstate.record(st, "getMoney", price)
+    if user:
+        user.money = (user.money or 0) + price
+        db_session.add(user)
+    return build_response(user, userData={"userPoint": _user_point(user)}, userMedals=changed,
+                          sellUserSkillIds=[s["userSkillId"] for s in sold])
 
 
-@register(55)  # POST /skill/evolve
+# 2026-12-25 new: feeds skills into a skill of the same group (not sent by 1.0.1)
+@register(55)  # POST /skill/evolve {baseUserSkillId, componentUserSkillIds}
 def handle_skill_evolve(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, userData={"userPoint": _user_point(user)}, userMedals=[], userSkills=[],
-                          userSkillIds=[])
+    # reply: userData.userPoint, userMedals (upserted), userSkills (the base, levelled), userSkillIds (removed).
+    # Only components of the base's categoryEvolve are used; each adds its own EXP + SKILL_EVOLVE_BONUS.
+    base_id = request_data.get("baseUserSkillId")
+    with gstate.State(user, db_session) as st:
+        base = gstate.find_skill(st, base_id)
+        row = gstate.skill_row(base["skillId"]) if base else None
+        if not row:
+            return client_error(55, request_data, user, "That skill is no longer available.")
+        used = []
+        for sid in dict.fromkeys(request_data.get("componentUserSkillIds", []) or []):
+            s = gstate.find_skill(st, sid)
+            srow = gstate.skill_row(s["skillId"]) if s and sid != base_id else None
+            if srow and srow.get("categoryEvolve") == row.get("categoryEvolve"):
+                used.append(s)
+        cost = SKILL_EVOLVE_COST_PER_LV * len(used) * base["level"]
+        if used and (user.money if user else 0) < cost:
+            return client_error(55, request_data, user, "You don't have enough Munny.")
+        cap = gstate.skill_exp_at(row, int(row.get("maxLv", 1) or 1))
+        base["exp"] = min(base["exp"] + sum(s["exp"] + SKILL_EVOLVE_BONUS for s in used), cap)
+        base["level"] = gstate.skill_level_for(row, base["exp"])
+        changed = [_medal_copy(m) for m in gstate.remove_skills(st, [s["userSkillId"] for s in used])]
+        gstate.record(st, "useMoney", cost if used else 0)
+        out = dict(base)
+    if user and used:
+        user.money = max(0, (user.money or 0) - cost)
+        db_session.add(user)
+    return build_response(user, userData={"userPoint": _user_point(user)}, userMedals=changed, userSkills=[out],
+                          userSkillIds=[s["userSkillId"] for s in used])
 
 
+# Album challenges are dead in 1.0.1 (the list popup has no caller; its rows show fixed text) and the albumChallenge
+# master has no data: 15 sends userAlbumChallenge [] and 56 isNewAlbumChallenge 0.
+ALBUM_CHALLENGE_RECEIVED = 2          # status: GUESS AC1 (0 open, 1 achieved, 2 received)
+
+
+# 2026-12-25 new: claims a challenge's reward once (not sent by 1.0.1; no challenge rows exist)
 @register(144)  # POST /user/album/challenge/update {challengeId}
 def handle_album_challenge_update(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, userAlbumChallenge=[], userMaterials=[], userMedals=[], userSkills=[],
-                          userAvatarParts=[], userKeyblades=[], userTitles=[], userStone=_user_stone(user),
+    # row: {challengeId, rewardType, rewardId, num, assignSkillType / Id / Lv, ...} (master albumChallenge)
+    cid = _as_int(request_data.get("challengeId"), 0)
+    row = _master_row("albumChallenge", "challengeId", cid)
+    with gstate.State(user, db_session) as st:
+        mark, medals, done = gstate.grant_mark(st), [], st.setdefault("album_challenges", {})
+        if row and user and done.get(str(cid)) != ALBUM_CHALLENGE_RECEIVED:
+            done[str(cid)] = ALBUM_CHALLENGE_RECEIVED
+            medals = _grant(user, st, row.get("rewardType", 0), row.get("rewardId", 0), row.get("num", 1),
+                            (row.get("assignSkillType", 1), row.get("assignSkillId", 0), row.get("assignSkillLv", 1)))
+        challenges = [{"challengeId": int(k), "count": 0, "status": v} for k, v in sorted(done.items())]
+        granted = gstate.granted_since(st, mark)
+        materials, skills = gstate.materials_list(st), gstate.skills_of(st, medals)
+    return build_response(user, userAlbumChallenge=challenges, userMaterials=materials, userMedals=medals,
+                          userSkills=skills, **granted, userStone=_user_stone(user),
                           userData={"userPoint": _user_point(user), "userDetail": _user_detail(user)})
 
 
-@register(143)  # PUT /system/uuid {accessToken, platformType}: account transfer; nothing parsed
+# 2026-12-25 new: take-over: this device now opens the linked account
+@register(143)  # PUT /system/uuid {accessToken, platformType} (not retryable): ret only
 def handle_system_uuid(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    # After success the client shows "taken over", clears every cached response and returns to the title; the next
+    # handshake (same device UUID) must open the linked account (link.take_over). The old account keeps its data.
+    if not user:
+        return build_error(user, "No linked data was found.")
+    try:
+        target = glink.take_over(db_session, user, request_data.get("accessToken"), request_data.get("platformType"))
+    except glink.LinkError as e:
+        return build_error(user, str(e))
+    logger.info("TAKE-OVER: device of user %s now opens user %s", user.id, target.id)
     return build_response(user)
 
 
@@ -2947,13 +3363,14 @@ def _notify_staff(db_session: DBSession, p, key: str, newcomer: Optional[dict] =
             _notify(db_session, uid, key, newcomer)
 
 
+# 2026-12-25 new: the lent medal's skills
 def _member_entry(db_session: DBSession, uid: int, detail: bool = False) -> dict:
     """SupportUser for a player (+ the Detail fields PartyMemberList reads when getDetail was sent)."""
     o = db_session.get(User, uid)
     if o is None:
         return _sora_support(None, db_session)
     e = _support_entry(o.id, o.user_name or "Player", _lux_rank(o), _support_medal(o, db_session), _user_avatar(o), o)
-    e.update(_user_titles(o))
+    e.update(_user_titles(o), userSkills=_lent_skills(db_session, o, e["userMedal"]))
     kbs = _user_keyblades(o, db_session)
     kb = next((k for k in kbs if k.get("isFavorite")), kbs[0] if kbs else None)
     e["keybladeId"] = kb["keybladeId"] if kb else 1000
@@ -3159,12 +3576,31 @@ def handle_party_applicant_reject(request_data: dict, user: Optional[User], db_s
     return build_response(user, partyApplicant=gparty.applicant_obj(a))
 
 
+# player-level range per search filter index (0 = any); GUESS: PT12
+INVITE_LEVEL_BUCKETS = {1: (1, 30), 2: (31, 60), 3: (61, 100), 4: (101, 10 ** 6)}
+# earnLuxRank class -> Lux earned this week. The client sends the five Lux buttons reversed (button 1 -> class 5,
+# 2 -> 4, 3 -> 3, 4 -> 2, 5 -> 1), so class 5 is the first button; taken as the top earners (GUESS: PT13).
+INVITE_LUX_CLASSES = {1: (0, 999), 2: (1000, 4999), 3: (5000, 19999), 4: (20000, 49999), 5: (50000, 10 ** 12)}
+
+
+# 2026-12-25 new: the search filters are applied
 @register(92)  # GET /party/invite/search {level, playTimezones, playFrequently, earnLuxRank}
 def handle_party_invite_search(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    # players of this server not in a party (the filters are advisory; GUESS: PT12)
+    # players of this server not in a party, matching the filter popup: level = a level-range index
+    # (INVITE_LEVEL_BUCKETS), playTimezones = one slot 1..6 or [] for any, playFrequently 0 = any, else the
+    # player's play style (38), earnLuxRank = a class of Lux earned this week (INVITE_LUX_CLASSES, 0 = any).
     me = user.id if user else 0
-    found = [o for o in db_session.query(User).filter(User.id != me, User.tutorial_done.is_(True)).limit(200)
-             if not gparty.membership(db_session, o.id)][:30]
+    lo, hi = INVITE_LEVEL_BUCKETS.get(_as_int(request_data.get("level"), 0), (0, 10 ** 6))
+    slots = {s for s in (_as_int(x) for x in request_data.get("playTimezones") or []) if s}
+    freq = _as_int(request_data.get("playFrequently"), 0)
+    lux_lo, lux_hi = INVITE_LUX_CLASSES.get(_as_int(request_data.get("earnLuxRank"), 0), (0, 10 ** 12))
+    weekly = gparty.lux_since(db_session, gparty.week_start(), "user")
+
+    def fits(o):
+        return (lo <= _lux_rank(o) <= hi and (not slots or slots & set(_play_timezones(o)))
+                and (not freq or (o.play_frequently or 0) == freq) and lux_lo <= weekly.get(o.id, 0) <= lux_hi)
+    found = [o for o in db_session.query(User).filter(User.id != me, User.tutorial_done.is_(True)).limit(500)
+             if fits(o) and not gparty.membership(db_session, o.id)][:30]
     return build_response(user, partyUserList=[_member_entry(db_session, o.id) for o in found])
 
 
@@ -3421,9 +3857,12 @@ def _parade_placeholder(union_id: int, rank: int) -> dict:
             "rank": rank, "lux": 0}
 
 
-@register(139)  # GET /link/members {platformIds, platformType}: social-network friends - none here
+# 2026-12-25 new: Facebook friends who play here, as supporters
+@register(139)  # GET /link/members {platformIds, platformType} (not retryable)
 def handle_link_members(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, linkUserList=[])
+    uids = glink.linked_users(db_session, request_data.get("platformIds"), request_data.get("platformType"))
+    return build_response(user, linkUserList=[_supporter(db_session, user, uid) for uid in uids
+                                              if not user or uid != user.id])
 
 
 # --------------------------------------------------------------------------- serial codes, invite codes, stubs
@@ -3480,13 +3919,27 @@ def handle_invitecode(request_data: dict, user: Optional[User], db_session: DBSe
                           inviteRemainingNumber=max(INVITE_CAP - rec["invited"], 0))
 
 
-@register(34)  # POST /system/push/regist {deviceType, deviceToken}: no parser; nothing to push to
+# 2026-12-25 new: keeps the device token (no push channel here)
+@register(34)  # POST /system/push/regist {deviceType, deviceToken} (not retryable): ret only
 def handle_push_regist(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    if user and request_data.get("deviceToken"):
+        with gstate.State(user, db_session) as st:
+            st["push"] = {"deviceType": _as_int(request_data.get("deviceType"), 0),
+                          "deviceToken": str(request_data.get("deviceToken"))[:512]}
     return build_response(user)
 
 
-@register(35)  # POST /system/push/help: "help me" push after an unfinished raid (no parser); bosses are already
-def handle_push_help(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:  # party-shared
+# 2026-12-25 new: a raid help request becomes a party chat line
+@register(35)  # POST /system/push/help {} (not retryable): ret only
+def handle_push_help(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    # sent before the raid result when 113 had reliefFlag 1 (own boss still up). No push here: the party (who
+    # already see the boss in /raid/list) gets a chat line from the player.
+    from . import chat as gchat
+    if user:
+        row = graid.own(db_session, user.id)
+        raid = graid.load(row) if row else None
+        if raid and raid["status"] == graid.RAID_STATUS_ACTIVE:
+            gchat.post_system(db_session, user.id, "I need help with my Raid Boss!")
     return build_response(user)
 
 
@@ -3545,31 +3998,79 @@ def handle_purchase_finish(request_data: dict, user: Optional[User], db_session:
             logger.info("PURCHASE: %s (transaction %s) -> +%s Jewels, benefit %s", pid, tid,
                         int(row.get("number", 0)) + int(row.get("bonus", 0)), row.get("benefitId") or "-")
     return build_response(user, userData={"userPoint": _user_point(user)}, userStone=_user_stone(user),
-                          paymentInfo={"cesaLimitAge": 20, "chargeMoneyThisMonth": 0, "lastchargeMoneyThisMonth": 0},
-                          userBenefits=granted, receiptStatus=1)
+                          paymentInfo=_payment_info(user), userBenefits=granted, receiptStatus=1)
 
 
-@register(132)  # GET /campaign/pincode (no callers) / 136 PUT /campaign/pincode/status: KHchi avatar link
-@register(136)
+# --------------------------------------------------------------------------- avatar link (pincode, link.py)
+# Other menu "User code" (shown only with functionFlags 0x08). The KHchi side no longer exists: two players of this
+# server pair instead. 136: destAccept false -> the code popup; both true -> "already completed".
+# 2026-12-25 new: link state
+@register(132)  # GET /campaign/pincode (not sent by 1.0.1)
+@register(136)  # PUT /campaign/pincode/status {} (not retryable)
 def handle_pincode_status(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    # avatarSync {srcAccept, destAccept} (JSON booleans); the KHchi side no longer exists (button off: flag 0x08)
-    return build_response(user, avatarSync={"srcAccept": False, "destAccept": False})
+    src, dest = glink.sync_status(db_session, user.id) if user else (False, False)
+    return build_response(user, avatarSync={"srcAccept": src, "destAccept": dest})
 
 
-@register(133)  # POST /campaign/pincode: generate a link number (avatarSync.pinCode)
+# 2026-12-25 new: the player's link number
+@register(133)  # POST /campaign/pincode {} (not retryable)
 def handle_pincode_create(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, avatarSync={"srcAccept": False, "destAccept": False, "pinCode": "00000000"})
+    if not user:
+        return build_error(user, "The link number could not be issued.")
+    src, dest = glink.sync_status(db_session, user.id)
+    return build_response(user, avatarSync={"srcAccept": src, "destAccept": dest,
+                                            "pinCode": glink.issue_pin(db_session, user.id)})
 
 
-@register(134)  # PUT /campaign/pincode {pinCode}: no parser
-@register(135)  # DELETE /campaign/pincode: no parser
-def handle_pincode_other(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+# 2026-12-25 new: entering another player's number pairs both and gives the link rewards
+@register(134)  # PUT /campaign/pincode {pinCode} (not retryable): ret only; an error shows ret.error
+def handle_pincode_enter(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    if not user:
+        return build_error(user, "This number is not valid.")
+    try:
+        partner = glink.enter_pin(db_session, user.id, request_data.get("pinCode"))
+    except glink.LinkError as e:
+        return build_error(user, str(e))
+    for who in (user, db_session.get(User, partner)):
+        if who is None:
+            continue
+        with gstate.State(who, db_session) as st:
+            for label, items in gevents.avatar_link_rewards():
+                for rtype, rid, num in items:
+                    add_present(st, rtype, rid, num, label)
+            st["coordinate_changed"] = 1             # MyPage's "linkage avatar" popup, once (56)
+    logger.info("AVATAR LINK: user %s <-> user %s", user.id, partner)
     return build_response(user)
 
 
-@register(27)  # GET /system/resourceEv {resourceIds}: event resources - never sent without events
+# 2026-12-25 new: ends the pairing
+@register(135)  # DELETE /campaign/pincode (not sent by 1.0.1): ret only
+def handle_pincode_delete(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    if user:
+        glink.drop_pin(db_session, user.id)
+    return build_response(user)
+
+
+# 2026-12-25 new: every requested event pack served from <KHUX_DATA_DIR>/R; a missing one is refused
+@register(27)  # GET /system/resourceEv {resourceIds}
 def handle_resource_ev(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, resourceEv=[])
+    # resourceEv [{resourceId, versions: [like 26]}]: every requested id must be present, or nothing downloads. The
+    # client joins the data pieces into r/<id>.mp4 and the index into r/<id>.png. A pack is a BGAD container + index
+    # like misc.mp4 / misc.png, put at <KHUX_DATA_DIR>/R/<id>.mp4 and <id>.png (served by /data/resource).
+    # An id without a pack is refused: empty versions would install an empty pack. master.py ends the evResource rows
+    # without a pack, so the client should never ask for one.
+    from .master import event_pack_paths
+    base_url = "http://api.sp.kingdomhearts.com/data/resource"
+    out = []
+    for raw_id in request_data.get("resourceIds", []) or []:
+        rid = _as_int(raw_id)
+        mp4, png = event_pack_paths(rid) if rid is not None and rid >= 0 else ("", "")
+        if not (os.path.isfile(mp4) and os.path.isfile(png)):
+            logger.warning("RESOURCE EV: no pack for %r", raw_id)
+            return client_error(27, request_data, user, "The event data could not be downloaded.")
+        out.append({"resourceId": rid,
+                    "versions": [_resource_version(mp4, f"{base_url}/{rid}.mp4", png, f"{base_url}/{rid}.png")]})
+    return build_response(user, resourceEv=out)
 
 
 @register(99)  # GET /stage: no callers in 1.0.1 (it uses 100 /stage/160310)

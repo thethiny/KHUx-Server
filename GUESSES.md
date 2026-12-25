@@ -78,7 +78,8 @@ From the client (not guesses): max 30 members (hard-coded), 5 open requests per 
 | PT6 | `failedStatus` 1 = party full / closed, 2 = too many requests (the client only checks != 0). | `party.apply/offer` | - |
 | PT7 | **[wiki: corrected, implemented]** Moderators (admins) may invite, accept requests, expel, promote other members to moderator, and edit name / play style / approval / message; only the leader hands over leadership; a leader must hand over before changing union (the client refuses union changes in a party). Leaving leader -> an admin, else the longest member (GUESS). | `party.py`, handlers 75, 86-91 | chiunion.tumblr.com/post/142729520571 |
 | PT9 | Party login (77) grants nothing (no reward fields). | handler 77 | - |
-| PT12 | Player search (92) lists players without a party; its filters are not applied. | handler 92 | - |
+| PT13 | 92 `earnLuxRank`: the client sends the five Lux buttons reversed (button 1 -> class 5 ... 5 -> 1, settled by the spec agent). Classes are Lux earned this week: 1 = 0-999, 2 = 1,000-4,999, 3 = 5,000-19,999, 4 = 20,000-49,999, 5 = 50,000+ (so the first button = the top earners); 0 = any. The brackets and which end button 1 is are ours (the button texts are TextData 1038000xx, unread). | `INVITE_LUX_CLASSES` | Read the button texts with the emulator. |
+| PT12 | **[implemented 2026-12-25]** Player search (92) lists players without a party matching the filter popup: `level` index 1..4 = player level 1-30 / 31-60 / 61-100 / 101+ (0 = any; the buckets are ours), `playTimezones` = one slot matched against the player's play style (38), `playFrequently` 0 = any else equal. `earnLuxRank` (a Lux-rank class) is not applied: its classes are unknown. | handler 92, `INVITE_LEVEL_BUCKETS` | The original buckets. |
 | PT13 | Only the order is documented (Diamond > Platinum > Gold > Silver > Bronze); the thresholds (top 5/15/35/65%) are ours. Individual S/A/B/C ranks came from the previous week's Lux place (~top 1000 / 10000 / 20000 / 100000). | `party.party_rank` | khux-guides 153222872056; chiunion 137052050876 |
 | RK1 | **[settled: user]** Ranking weeks turn over at 08:00 server local time on the server's default weekday (Monday; `KHUX_WEEK_START` 0-6 overrides), months at 08:00 on the 1st. | `party.week_start`, `month_start` | user |
 | RK2 | Rankings list only this server's players; "Own" shows the 5 places around you. | ranking handlers | - |
@@ -143,12 +144,12 @@ The client never checks event dates, weekdays or time slots; it shows whatever 1
 | O2 | `userSphere.notChargedSphereBoardIds` is always empty (no reader found in 1.0.1). | `_user_sphere` | - |
 | O3 | **[superseded by RK4]** `/ranking/reward/check` (130) pays the closed ranking periods. | handler 130 | - |
 | O4 | **[superseded by E7]** Campaign multipliers come from the running evCampaign rows. | `_campaign_power` | - |
-| O5 | `userDetail.mvpCount` is always 0: raids work out an MVP (`_raid_mvp`) but nothing counts it (`users.mvp_count` unused). | `_user_detail` | Count raid MVPs if a screen shows the number. |
+| O5 | **[implemented 2026-12-25]** `users.mvp_count` counts the raids where the player was the top damage dealer (when the reward is handed out, 109/110). `userDetail.mvpCount` sends it. | `_raid_rewards`, `_user_detail` | - |
 | O6 | `userDetail.lastPlay*SphereBoardId` are always 0, so the Avatar Board select never reopens the last board. | `_user_detail` | Store the last board per type on 42/57. |
 | O7 | **[settled: user, implemented]** `user.continueLoginCount` = the login streak kept by the login bonus (60). | `_user_obj`, handler 60 | - |
 | O8 | **[implemented]** Supporters: party mates flagged `isParty` and listed first; the owner of a borrowed medal earns 10 Friend Points from a party member, 5 from anyone else (JP before 1.20); keybladeId = the owner's favourite keyblade; `earnLuxRank` 0. | `_supporter`, `_chosen_supporters` | - |
 | O9 | **[settled]** Medal box starts at 50 (misc 102, M1) everywhere. | models, `_max_medal` | - |
-| O10 | `/system/coppa` (24) sends hard-coded misc values; 906 is sent as the current year - 13 (2013) where the data has 2016. | handler 24 | Read them from the misc table. |
+| O10 | **[implemented 2026-12-25]** `/system/coppa` (24) reads misc 116 / 900-907 from the misc table, except 906 (the last year of the birthday list, 2016 in the data), sent as the current year so today's players can pick their real year. 907 **non-zero skips the birthday screen, 0 shows it** (client: SceneBirthRegister; settled by the spec agent, round 2). The data's 30 is served, so new accounts skip it as the original build did and their age stays unknown (20); `KHUX_MISC_907=0` shows it. Whether to show it is the user's call. | handler 24 | - |
 | O11 | **[implemented]** `versionRes` defaults to 1, so a fresh install downloads misc.mp4/png; `KHUX_VERSION_RES` overrides it. | `build_ret` | - |
 | O12 | **[implemented]** A quest or raid left open (app closed) is offered back at boot (`stageResumption` 1 / 2); it restarts from the beginning (web research O12). | `_stage_resumption` | - |
 | O13 | `userDetail.luxGetRatio` is always 100 (`users.lux_get_ratio` unused). | `_user_detail` | Find a reader / a source for other values. |
@@ -160,6 +161,57 @@ The client never checks event dates, weekdays or time slots; it shows whatever 1
 | P2 | UserPoint / UserStone values are int32 on the client: money, Jewels, Friend / Raid points and every coin are capped at 999,999,999 (the counters' 9 digits) at the User model. | `models.User._cap_points` | The original cap (misc 118 / 124 are candidates). |
 | B1 | A reward medal that does not fit the medal box (maxMedal) goes to the present box ("Medal Box Full") instead of past the cap; draws are not affected (the client refuses a draw with a full box). | `_grant` | - |
 | B2 | Reward type 12 (Avatar Board unlock) gives the board, bought; type 24 (stamp) gives nothing because every stamp is owned already (CH1). Neither occurs in today's data. | `_grant` | - |
+
+## Skills (`src/state.py` skills section, handlers 11 / 46 / 50 / 53 / 55 and every reply with medals)
+
+Client facts (from the spec agent): a skill always sits on a medal (`Skill.userMedalId` and `Medal.userSkills`, at
+most 2); the client rolls the triggers and applies the effects; the medal detail shows LV, an EXP bar from the
+skillExp curve and the trigger %. Rewards carry `skillType` 1 none / 2 random / 3 fixed (`skillId`, `skillLv`).
+
+| # | Guess | Where | How to confirm |
+|---|---|---|---|
+| SK1 | A "random skill" (skillType 2: 931 stage / chest reward slots) is a random rank-1 skill (Attack Boost I, Poison, Paralysis, Sleep, Defense Boost I, Attack Boost All I) at Lv 1, only on medals with `skillSlot` >= 1. A fixed skill named by the data always fits one slot (the Avatar Board Scrooge carriers have `skillSlot` 0). | `state.assign_skill`, `random_skill_id` | Old drop screenshots (skill level / kind on dropped medals). |
+| SK2 | 50 (not sent by 1.0.1): a skill sells for 100 Munny per level (the skill master has no price). | `SKILL_SELL_PER_LV` | Later-version data. |
+| SK3 | 55 (not sent by 1.0.1): only components of the base's `categoryEvolve` are used; each adds its own EXP + 100; costs 100 Munny x components x the base's level; EXP capped at the max level. | `handle_skill_evolve` | Later-version data. |
+| SK4 | 53 overwrite: rolled with the rate the fusion screen shows (medalMisc 121..122 by level, same `categoryEvolve` as the first component's skill, x evCampaign type 16, capped at 100%). Success: the base's old skill is removed and it gets the first component's skill (same skill id and EXP, a new record). Failure or overwrite off: the base keeps its own. Either way the components' skills are consumed. A same-skill overwrite does not merge levels or EXP. | `_overwrite_rate`, handler 53 | Fusion videos with a skill overwrite. |
+| SK5 | 49 medal sell deletes the sold medals' skills on the server and sends `userSkills: []` (the client upserts 49's list and 1.0.1 has no skill inventory). The cached record stays on the client until the next 11. | handler 49, `state.remove_medals` | - |
+| SK6 | 53: the fusion screen offers the overwrite (with its rate) whenever component 1 has a skill, also onto a `skillSlot` 0 base; the client is the authority, so a successful roll gives such a base its one skill. | handler 53 | - |
+| F3 | 53 `enhanceEffect`: 3 "Wonderful" (x medalMisc 119 = x2 EXP) 3% of fusions, 2 "Great" (x medalMisc 118 = x1.5) 10%, else 1 (plain). The multipliers are the unread medalMisc values; the odds are ours. Counted as medalEnhanceGreatSuccess / BigSuccess / Success. | `ENHANCE_ODDS`, handler 53 | Old fusion videos (how often Great / Wonderful showed). |
+
+## Profile record (`state.user_record`, handler 4)
+
+| # | Guess | Where | How to confirm |
+|---|---|---|---|
+| RC1 | The six Album counters: `medal.darklight` 1 = light (hikari), 2 = dark (yami); `attribute` 1 Power, 2 Speed, 3 Magic. | `state._ZUKAN` | Compare with a profile screenshot. |
+| RC2 | Counters start when this build first touches a save: getMedal / getStarN / stageClear / challengeClear are seeded from the current state; money, sales, fusions and drops count from then on. login = the login-bonus total days, continueLogin = the streak, getLux = total Lux, openAllSphere / openGrid from the boards. raiseDraw counts purchases (not medals); getMaterial counts materials from quests and rewards. | `state._record`, handlers | - |
+| RC3 | `userRanking.rank` on the profile = place by total Lux among this server's players (0 = no Lux yet). | `_lux_place` | - |
+
+## Account link and avatar link (`src/link.py`, handlers 56 / 132-136 / 139-143)
+
+| # | Guess | Where | How to confirm |
+|---|---|---|---|
+| LK1 | Facebook only. The accessToken cannot be verified, so it is an opaque credential: its SHA-256 is stored, `linkPlatformId` = "fb" + its first 16 hex digits. A real Facebook token changes per login, so a take-over (143) needs the very token that was linked. 143 moves the linked account onto the calling device UUID; the caller's own account keeps its data with no device. Buttons hidden (functionFlags 0x200 / 0x10 off). | `link.link`, `link.take_over` | - (no Facebook on a private server) |
+| LK2 | Avatar link: A issues a number (133, stable once issued), B enters it (134): both paired. 136 sends srcAccept = destAccept = paired, so the "one side confirmed" branch (104700011) never shows. 135 unpairs both. Button hidden (functionFlags 0x08 off). | `link.sync_status` | - (the KHchi side is gone) |
+| LK3 | Avatar link rewards: both players get the items of the `avatar_link` campaign in `data/campaigns.json` (empty: the original avatar items are unknown) and MyPage's "linkage avatar" popup once (56 `isChangeCoordinate` 1). The outfit itself is not changed. | `events.avatar_link_rewards`, handler 134 | - |
+
+## Birthday and payment info (handlers 8 / 22 / 24 / 40 / 62 / 73)
+
+| # | Guess | Where | How to confirm |
+|---|---|---|---|
+| BD1 | The birthday (62 step 1 "YYYY-MM-01 00:00:00", or 40 year / month) is stored as "YYYY-MM" (`users.birthday`). Age = years since, minus one before the birth month (the day is not asked). Unknown birthday = age misc 902 (20, adult). paymentInfo: cesaLimitAge = age, billed 0 (purchases are free), remaining = misc 903 under misc 901, misc 904 under misc 902, else 0 (display only). 8 answers MMDD with day 01. | `_age`, `_payment_info` | - |
+
+## Raids, quests, draws (2026-12-25 additions)
+
+| # | Guess | Where | How to confirm |
+|---|---|---|---|
+| R8 | 113 `reliefFlag` 1 (the client then sends 35) on the player's own boss when it survived the fight, once per boss. 35 posts "I need help with my Raid Boss!" in the party chat as the player (no push service). | handler 113 / 35 | Old raid videos (how often the help push was offered). |
+| R9 | 112 `vitalsLog`: the other players who hit this boss (up to 6, most damage first), `damage` = their total damage on it, `keybladeId` = their favourite keyblade (styles the helper avatar). Client (spec agent, round 2): damage is only a floating number, the boss HP comes from `raid.parts`; `partsId` is not read for attackers (1 is sent). `partsLog` / `players` stay empty. | `_raid_helpers` | - |
+| R10 | 112 / 116 `campaigns` = the running evCampaign ids covering the boss's / round's stage, as 103 does (E7 rule). | `_stage_campaigns` | - |
+| Q11 | 103 `userRandomEnemies`: each random-team id of the map (team record +0x1C, non-zero) is left out with 50% chance, never all of them, never 0. `stage_maps.json` has no team ids yet (tools/extract_stage_maps.py skips team records), so the list is empty and every team appears. If several teams share an id, listing it once removes them all while the enemies-left count drops by one: when ids are extracted, list a shared id once per team (R2-3). | `stagemap.dropped_random_teams` | Re-extract the maps with team ids; compare spawns with old videos. |
+| C11 | Coliseum chests: 116 rolls the round's map chests like 103 (`userTreasures`: the client shows a chest's prize from it by uniqueTreasureId). 118 never says which chests were opened (its request is isSkip, enemyDeadNumber, mimicDeadNumber, maximumDamage, userKeybladeId, burst, lux, rank, stageCount, stageId), so **every chest rolled at 116 is paid when 118 names the pending round (same stageId and stageCount), whatever its isSkip** (prizes fixed at the round's start, paid at its clear, as the original server would have had to). isSkip is the one-turn-win flag of a fully fought round: skipped rounds send no 116 / 118, and leaving mid-round sends a retire, so every 118 is a played round (client, spec agent review 2). Medals, materials, Munny and coins are paid; the in-battle pickups (8 / 9) and Lux (in 118's `lux`) are not. A 118 naming another round, a retire (117) or a second clear pays none; a resend of the same clear is answered from the stored reply. Today no Coliseum stage (2015xxxx ids) is in `stage_maps.json` (the extractor reads 5-digit story maps), so the chests are empty. | handlers 116 / 117 / 118, `_grant_drops(all_treasures)` | Extract the Coliseum maps; old videos of Coliseum chest prizes. |
+| E11 | **[implemented 2026-12-25]** evResource rows still current (endTime later than now minus 2 days, for device clocks) without a pack in `<KHUX_DATA_DIR>/R` are served with `validResource` 0 (the client asks 27 from its cached master and skips those rows before reading dates). Ended rows (all of today's, 2016) are untouched, so the table stays as revision 55 served it. When a current row is changed the server logs an error asking to bump MASTER_REV; it does not bump it itself. 27 refuses a missing id (sessionTO) only as the last resort. | `master.py` guard, handler 27 | - |
+| G1 | Draw day limits and bonus medals are optional banner keys (`dayLimit`, `bonus {addType, medalIds}` in `data/banners.json`); no banner uses them today. The limit counts per server day (12:00). | `gacha.day_limit`, `gacha.bonus`, handlers 70 / 71 | - |
+| AC1 | Album challenge status 0 open / 1 achieved / 2 received; 144 (not sent by 1.0.1) pays a row once. No rows exist (no albumChallenge data); 15 / 56 send none. | handler 144 | - |
 
 ## Error answers the client can leave
 

@@ -75,7 +75,24 @@ def roll_stage(stage_id: int, medal_power: int = 10000) -> dict:
     return out
 
 
+# 2026-12-25 new: the random enemy teams left out of a quest (103 userRandomEnemies)
+def dropped_random_teams(stage_id: int) -> list:
+    """A random subset of the map's random-team ids (team record +0x1C, non-zero; "randomTeams" in
+    stage_maps.json), never all of them and never 0 (id 0 teams would all vanish). GUESS: Q11 - each id is left
+    out with RANDOM_TEAM_SKIP chance. Maps extracted without team ids give []: every team appears."""
+    ids = sorted({int(t) for t in stage_map(stage_id).get("randomTeams", []) if int(t) > 0})
+    out = [t for t in ids if random.random() < RANDOM_TEAM_SKIP]
+    return out[:-1] if ids and len(out) == len(ids) else out
+
+
+RANDOM_TEAM_SKIP = 0.5
+
+
+# 2026-12-25 new: each dropped slot also carries the medal's skill (assignSkillType / Id / Lv)
 def items(entry: dict) -> list:
-    """(type, id, num) for the dropped slots of a rolled entry."""
+    """(type, id, num, skill) for the dropped slots of a rolled entry; skill = (skillType, skillId, skillLv)."""
     row = _reward_row(entry["rewardId"]) or {}
-    return [(t, row["id"][k], row["num"][k]) for k, t in enumerate(entry["drop"]) if t]
+
+    def skill(k):
+        return tuple((row.get(f) or [0] * (k + 1))[k] for f in ("assignSkillType", "assignSkillId", "assignSkillLv"))
+    return [(t, row["id"][k], row["num"][k], skill(k)) for k, t in enumerate(entry["drop"]) if t]

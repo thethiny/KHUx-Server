@@ -76,11 +76,27 @@ def lot_count(b: dict) -> int:
     return sum(lot["count"] for lot in b["lots"])
 
 
-def list_entry(b: dict) -> dict:
+# 2026-12-25 new: draws a banner allows per server day (banner "dayLimit"; 0 = unlimited)
+def day_limit(b: dict) -> int:
+    return max(int(b.get("dayLimit", 0) or 0), 0)
+
+
+# 2026-12-25 new: the bonus medals one purchase adds (banner "bonus": {addType, medalIds}; none = addType 1)
+def bonus(b: dict) -> tuple:
+    """-> (addType, medal ids). addType 1 = no bonus; any other value opens the client's "You got a bonus!" popup
+    for the listed medals (they must also be in userMedals)."""
+    extra = b.get("bonus") or {}
+    ids = [int(m) for m in extra.get("medalIds", []) if m]
+    return (int(extra.get("addType", 2)), ids) if ids else (1, [])
+
+
+# 2026-12-25 new: isDayLimited / userLimitedCount from the banner's day limit
+def list_entry(b: dict, remaining: int = 0) -> dict:
+    """remaining = draws left today (shown and checked by the client when isDayLimited: 0 disables the button)."""
     return {
-        "validAdd": 0, "drawMedalTypeId": b["id"], "drawType": 1, "sortId": b.get("sortId", b["id"]),
+        "validAdd": int(bonus(b)[0] != 1), "drawMedalTypeId": b["id"], "drawType": 1, "sortId": b.get("sortId", b["id"]),
         "payType": b.get("payType", 1), "price": b["price"], "lotCount": lot_count(b),
-        "isDayLimited": int(b.get("isDayLimited", 0)), "userLimitedCount": 0,
+        "isDayLimited": int(day_limit(b) > 0), "userLimitedCount": max(int(remaining), 0) if day_limit(b) else 0,
         "name": b["name"], "description": b["description"],
         "bannerUrl": b.get("bannerUrl") or f"{BANNER_BASE_URL}/{b['id']}.png",
     }

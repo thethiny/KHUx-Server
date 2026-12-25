@@ -429,6 +429,12 @@ def due_login_gifts(st, now=None):
     return out
 
 
+# 2026-12-25 new: what both players get when an avatar link pairs them (config avatar_link campaigns; GUESS: LK3)
+def avatar_link_rewards():
+    """[(label, items)] of the enabled avatar_link campaigns."""
+    return [(c.get("name", "Avatar Link"), _items(c)) for c in campaigns("avatar_link")]
+
+
 def quest_bonuses(quest_no, now=None):
     """[(label, items)] for the first clear of story quest number `quest_no` (config quest_bonus campaigns: every
     N-th quest, or an explicit list of quest numbers)."""

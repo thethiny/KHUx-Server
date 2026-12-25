@@ -184,6 +184,7 @@ async def report(request: Request, db=Depends(_db)):
     return _json({})
 
 
+# 2026-12-25 new: stores through add_message
 @router.post("/chat/message/{chat_id}/{_reply}")
 async def post_message(chat_id: int, _reply: int, request: Request, db=Depends(_db)):
     uid = _uid_from(request)
@@ -193,14 +194,27 @@ async def post_message(chat_id: int, _reply: int, request: Request, db=Depends(_
         return _json({"error": "not a member"}, 403)
     text = str((await _body(request)).get("messageData") or "")[:500]
     if text.strip():
-        n = _last_number(db, chat_id) + 1
-        db.add(ChatMessage(chat_id=chat_id, number=n, user_id=uid, data=text, status=0, created_at=datetime.utcnow()))
-        rec = db.get(ChatRead, (uid, chat_id)) or ChatRead(user_id=uid, chat_id=chat_id, read_number=0)
-        rec.read_number = max(rec.read_number or 0, n)          # your own message is read
-        db.add(rec)
+        add_message(db, chat_id, uid, text)
         db.commit()
-        logger.info("CHAT %s #%s from %s: %r", chat_id, n, uid, text[:80])
     return _json({})
+
+
+# 2026-12-25 new: one message into a chat (the caller commits)
+def add_message(db, chat_id, uid, text):
+    n = _last_number(db, chat_id) + 1
+    db.add(ChatMessage(chat_id=chat_id, number=n, user_id=uid, data=text, status=0, created_at=datetime.utcnow()))
+    rec = db.get(ChatRead, (uid, chat_id)) or ChatRead(user_id=uid, chat_id=chat_id, read_number=0)
+    rec.read_number = max(rec.read_number or 0, n)          # your own message is read
+    db.add(rec)
+    db.flush()
+    logger.info("CHAT %s #%s from %s: %r", chat_id, n, uid, text[:80])
+
+
+# 2026-12-25 new: a line from the server on the player's behalf in their party chat (no party: nothing)
+def post_system(db, uid, text):
+    chat_id = _party_of(db, uid)
+    if chat_id:
+        add_message(db, chat_id, uid, text)
 
 
 @router.delete("/chat/message/{chat_id}/{number}")
