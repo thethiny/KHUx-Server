@@ -35,7 +35,7 @@ settled). Rows without a mark are not documented anywhere reachable.
 | Q2 | `StageClear::Reward.rewardkind` 1 = first clear, 2 = mission. The client never reads it back, so any int works. | handler 106 | Not observable; harmless. |
 | Q3 | **[implemented]** A continue costs misc 113 = 100 Jewels: the data's price block 111-114 (medal box, AP, continue, union change; 111/112/114 confirmed by client code), matching the wiki's 100. | handler 105 | khuxwiki.com/wiki/Talk:Shop |
 | Q4 | **[source, implemented]** First clear of every 5th story quest: 150 Jewels + 10,000 munny to the present box (khux-guides 2015-09; the story maps have no jewel chests, so it was server-side). Existing accounts were backfilled once. | `data/campaigns.json` (quest_bonus), handler 106 | khux-guides.tumblr.com/post/129025106101 |
-| Q4 | Treasure guide (tutorialMisc 17 / widget 103) is suppressed with popupFlag bit 16: with our maps it would soft-lock. | popup flags | Whether 1.0.1's launch maps had a chest in quest 1060 area 1. |
+| Q5 | Treasure guide (tutorialMisc 17 / widget 103) is suppressed with popupFlag bit 16: with our maps it would soft-lock. | popup flags | Whether 1.0.1's launch maps had a chest in quest 1060 area 1. |
 
 ## Raids (`src/raid.py`, handlers 107-113)
 
@@ -55,7 +55,7 @@ settled). Rows without a mark are not documented anywhere reachable.
 |---|---|---|---|
 | L1 | **[settled: user]** The daily reset is 12:00 in the server's local time (the wiki's "11:00 UTC" was the EN server's own clock). | `_bonus_day` | user |
 | W1 | **[settled: user, old videos + 2016 guides]** The 5-day login bonus (bonusType 1: 50/50/100/100/200 Jewels) repeats after day 5: 500 per cycle, six cycles = the 3000 Jewels a month the user remembered. Each new day (12:00 server time) gives the next day of the cycle. | handler 60 | user; levelwinner.com, touchtapplay.com (Apr 2016) |
-| L2 | **[overturned by O7, user 2026-10-14: a missed day restarts the streak; handler 60 not changed yet]** A missed day does not restart the 5-day cycle (not documented; the 2016 guides say "log in consecutively"). The monthly 3000 Jewels the user remembered is this bonus (6 x 500), not daily missions; daily/weekly missions and the weekly pass are later features (4.3.1 client; khuxwiki Mission / Shop). | handler 60 | old videos |
+| L2 | **[overturned by O7, implemented]** The 5-day cycle is a streak: a missed day restarts it at day 1 (user, 2026-10-14). The monthly 3000 Jewels the user remembered is this bonus (6 x 500), not daily missions; daily/weekly missions and the weekly pass are later features (4.3.1 client; khuxwiki Mission / Shop). | handler 60 | old videos |
 | L3 | Login bonus rewards go to the present box (the response carries no user data). | handler 60 | Memories: did bonus Jewels arrive in the present box? |
 | L4 | `total` sends the milestone reached today, else the next one (display). Milestones are granted once, on their day. | handler 60 | Footage of the login bonus screen. |
 | L5 | Special bonuses (bonusType 3 "Newcomer Campaign", 4 events) are date-gated by their 2015-16 dates, so none is active. The server sends (and grants once a day) the specials whose window holds its clock (`KHUX_EVENT_NOW` inside a window shows the client's "memory" panel). Could be re-dated later. | handler 60 | Decide later. |
@@ -141,21 +141,65 @@ The client never checks event dates, weekdays or time slots; it shows whatever 1
 |---|---|---|---|
 | O1 | Rank-up gives `player.luxMedal` as Avatar Coins and refills AP (from the popup texts). | handlers (lux rank) | Seen working in game; the amounts come from master data. |
 | O2 | `userSphere.notChargedSphereBoardIds` is always empty (no reader found in 1.0.1). | `_user_sphere` | - |
-| O3 | `/ranking/reward/check` (130) hands out nothing: no ranking periods end on this server. | handler 130 | Decide when rankings get periods. |
-| O4 | Campaign multipliers (`evCampaign`) are all x1: no campaigns are scheduled. | `_campaign_power` | Decide which campaigns to run. |
+| O3 | **[superseded by RK4]** `/ranking/reward/check` (130) pays the closed ranking periods. | handler 130 | - |
+| O4 | **[superseded by E7]** Campaign multipliers come from the running evCampaign rows. | `_campaign_power` | - |
 | O5 | `userDetail.mvpCount` is always 0: raids work out an MVP (`_raid_mvp`) but nothing counts it (`users.mvp_count` unused). | `_user_detail` | Count raid MVPs if a screen shows the number. |
 | O6 | `userDetail.lastPlay*SphereBoardId` are always 0, so the Avatar Board select never reopens the last board. | `_user_detail` | Store the last board per type on 42/57. |
-| O7 | `user.continueLoginCount` is always 1 (the login bonus state could feed it). | `_user_obj` | Find where the client shows it. |
-| O8 | Supporters (102/103/112) always show keyblade 1000, `isParty` 0, `addKizunaPoint` 0, `earnLuxRank` 0: party mates are listed first but not flagged, and using a supporter never earns Friend (Kizuna) Points. | `_supporter` | Data or the user's memory for the Friend Point amounts. |
-| O9 | Medal box starting size is inconsistent: 50 in `models.py` and M1, 100 as the fallback in `_max_medal` / `_user_detail`. misc 102 (50) is not read by the client. | models, handlers | Pick one (M1 says 50). |
+| O7 | **[settled: user, implemented]** `user.continueLoginCount` = the login streak kept by the login bonus (60). | `_user_obj`, handler 60 | - |
+| O8 | **[implemented]** Supporters: party mates flagged `isParty` and listed first; the owner of a borrowed medal earns 10 Friend Points from a party member, 5 from anyone else (JP before 1.20); keybladeId = the owner's favourite keyblade; `earnLuxRank` 0. | `_supporter`, `_chosen_supporters` | - |
+| O9 | **[settled]** Medal box starts at 50 (misc 102, M1) everywhere. | models, `_max_medal` | - |
 | O10 | `/system/coppa` (24) sends hard-coded misc values; 906 is sent as the current year - 13 (2013) where the data has 2016. | handler 24 | Read them from the misc table. |
-| O11 | `versionRes` defaults to 0: a fresh setup only downloads misc.mp4/png with `KHUX_VERSION_RES=1`. | `build_ret` | Default to 1. |
-| O12 | Interrupted battles are never offered for resuming (`stageResumption.resumptionStatus` always 0, a July workaround). | `_stage_resumption` | Check how the client resumes before turning it on. |
+| O11 | **[implemented]** `versionRes` defaults to 1, so a fresh install downloads misc.mp4/png; `KHUX_VERSION_RES` overrides it. | `build_ret` | - |
+| O12 | **[implemented]** A quest or raid left open (app closed) is offered back at boot (`stageResumption` 1 / 2); it restarts from the beginning (web research O12). | `_stage_resumption` | - |
 | O13 | `userDetail.luxGetRatio` is always 100 (`users.lux_get_ratio` unused). | `_user_detail` | Find a reader / a source for other values. |
 | O14 | Notification options (137/138: AP, help, event) start off for a new account; the original default is unknown. | handler 137 | User's memory. |
-| O15 | `ret.isNewDayPeriod` is always 0 (no reader found yet; may be the daily-reset trigger). | `build_ret` | Find a reader. |
+| O15 | **[implemented]** `ret.isNewDayPeriod` is 1 on every non-login reply once the login-bonus day (12:00 server time) changed since the player's latest login (the client is sticky until the next 59 and returns to the title on a calm screen); never on 59 / 61; not during the tutorial. | `new_day_pending`, app.py | client code (APIManager::onRespond) |
 | F1 | Fusion: the x medalMisc 123 (25%) Munny discount applies when the base medal is at its max level (the client compares the base level with a value the decompile shows only as a stack slot right after reading medal.maxLv). | `_fusion_cost` | Fuse onto a max-level medal and compare the client's preview. |
 | F2 | Fusion: the special-attack gain per component is its UserMedalData+80 + 1, taken to be burstUpperNumber + 1 (its special-attack level); the total is capped at burst.maxEnhanceCount. | `_burst_up` | Fuse a copy with a raised special attack and compare the client's preview. |
+
+| P2 | UserPoint / UserStone values are int32 on the client: money, Jewels, Friend / Raid points and every coin are capped at 999,999,999 (the counters' 9 digits) at the User model. | `models.User._cap_points` | The original cap (misc 118 / 124 are candidates). |
+| B1 | A reward medal that does not fit the medal box (maxMedal) goes to the present box ("Medal Box Full") instead of past the cap; draws are not affected (the client refuses a draw with a full box). | `_grant` | - |
+| B2 | Reward type 12 (Avatar Board unlock) gives the board, bought; type 24 (stamp) gives nothing because every stamp is owned already (CH1). Neither occurs in today's data. | `_grant` | - |
+
+## Error answers the client can leave
+
+After an error dialog the client re-sends the same request (same `ruv`) whenever the reply could not be parsed,
+and, for an HTTP error, when the action is retryable (`handlers.NON_RETRYABLE` lists the others).
+
+- **Non-retryable refusals** answer HTTP 400 + `ret.error`.
+- **Retryable actions** that cannot be answered get `ret.sessionTO` (back to the title):
+  - an unknown or expired session;
+  - a body that does not decrypt;
+  - an exception (logged);
+  - a fusion or evolve whose base medal is gone.
+- **The last reply per player is kept in `last_replies`**, so the resend is answered from it, even after a restart.
+- **Retryable refusals that keep the success shape**, which re-syncs the client:
+  - 106 with no open quest (an empty clear);
+  - 42 / 52 / 54 refusals;
+  - 68 refusals (with the board as owned or unbought).
+
+## Deferred hardening (crafted requests only)
+
+The real 1.0.1 client never sends these, so the server does not refuse them yet. This is the last task, after
+everything else, in two parts:
+- Anti-cheat, behind an `ANTI_CHEAT` switch, **off by default**: refusing requests that change the sender's own
+  account (the table below), so a self-hosted server lets its players cheat.
+- Anti-malice, **always on, no switch**: protection against one player harming the server or other players
+  (identity, denial of service, input that crashes other players' games, shared raids). Needs its own audit first.
+
+| Area | What a crafted request can do today |
+|---|---|
+| Battle results | 106 / 113 / 118 add the `getPoint` exp / money / Lux and the `lux` they are sent, with any sign. 106 also adds any `getMaterials` id and number and counts any listed mission. 113 applies any per-part damage. |
+| Coliseum | 118 credits the next round without a pending 116. `isSkip` is trusted. |
+| Invite codes | Re-sending `inviteCode` in 62 re-arms the bonus paid by 63. 62 also renames the player (no 13-character cap) and changes union after the tutorial. |
+| Medal fusion / evolve | 53 accepts unowned, locked or support components and charges for phantom ids. 54 accepts any attachments, including the base, which deletes it, and does not check max level. |
+| Balances | 53 / 54 floor Munny at 0 instead of refusing. The tutorial draw never refuses. Union ids (62 / 69) are not range-checked, and 69 does not refuse a change while in a party. |
+| Decks / avatars | 43 stores unowned or duplicate medal ids and ignores deck cost. 41 / 62 equip avatar parts the player does not own. |
+| Stage / raid starts | 103 starts any stageId and pays the supporter's Friend Points on every call. 111 / 112 accept any party's raidId (a boss no longer active is refused). |
+| Purchases | 73 grants from `purchaseData.productId` without a 72 transaction. |
+| Items | 48 sells material ids the player does not own (0-count stacks). |
+| Input types | Non-numeric ids raise (now answered as an error / return to the title instead of a 500). |
+| Concurrency | Requests are serialised on one event loop. Several workers would need locks on the per-user JSON document and unique constraints (chat message numbers, invite codes). |
 
 ## Web research, 2026-10-14 (not applied yet)
 

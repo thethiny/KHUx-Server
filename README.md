@@ -20,7 +20,7 @@ colosseum, rankings, events and campaigns, login bonuses, avatars, and the in-ga
 ```
 pip install -r requirements.txt
 cp .env.example .env          # then set KHUX_DATA_DIR (and KHUX_REPO_DIR)
-KHUX_VERSION_RES=1 python run.py
+python run.py
 ```
 
 `run.py` serves plain HTTP on port 80, which is what v1.0.1 uses. `--fresh` deletes the database first (a new
@@ -37,7 +37,7 @@ itself. On an Android device or emulator, point those names at this machine (hos
 |---|---|---|
 | `KHUX_DATA_DIR` | (required) | Game data folder: `misc.mp4`, the master data `m/`, the downloadable resources |
 | `KHUX_REPO_DIR` | | Repository root, for the generated `misc.png` index |
-| `KHUX_VERSION_RES` | `0` | Resource version sent at login; `1` makes a fresh client download its resources |
+| `KHUX_VERSION_RES` | `1` | Resource version every reply carries; it must equal what the client installed from `/system/resource` (a fresh install has 0, so 1 makes it download the resources) |
 | `KHUX_FUNCTION_FLAGS` | `0x07` | Menu features the client shows (invitation codes, serial codes, shop benefit, ...; `0x207` adds the Facebook button) |
 | `KHUX_AP` | | Fixed AP value, for testing |
 | `KHUX_EVENT_NOW` | | `YYYY-MM-DD HH:MM`: fake server time for events, campaigns and login bonuses |

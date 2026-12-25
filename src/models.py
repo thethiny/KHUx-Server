@@ -16,11 +16,16 @@ from sqlalchemy.orm import (
     mapped_column,
     relationship,
     sessionmaker,
+    validates,
 )
 
 
 class Base(DeclarativeBase):
     pass
+
+
+# 2026-12-25 untested: new: int32-safe cap for points
+POINT_CAP = 999_999_999
 
 
 class User(Base):
@@ -91,6 +96,14 @@ class User(Base):
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     sessions: Mapped[list["Session"]] = relationship(back_populates="user")
+
+    # UserPoint / UserStone read these as int32 (IsInt): one value past 2^31 - 1 fails every reply that carries it.
+    # The cap is the 9 digits the client's counters show (GUESS: P2).
+    # 2026-12-25 untested: new: caps money/Jewels/points/coins
+    @validates("money", "free_stone", "pay_stone", "kizuna_point", "raid_point", "sphere_point", "stage_sphere_point",
+               "raid_sphere_point", "colosseum_sphere_point")
+    def _cap_points(self, key, value):
+        return min(value, POINT_CAP) if value is not None else value
     medals: Mapped[list["UserMedal"]] = relationship(back_populates="user")
     keyblades: Mapped[list["UserKeyblade"]] = relationship(back_populates="user")
     materials: Mapped[list["UserMaterial"]] = relationship(back_populates="user")
@@ -160,6 +173,20 @@ class UserState(Base):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     data: Mapped[str] = mapped_column(String, default="{}")
+
+
+# 2026-12-25 untested: new: persistent last reply for resends
+class LastReply(Base):
+    """The last reply sent to each player, for the client's resend of the same request (same ruv) after an error
+    dialog: answered from here instead of running twice, also across a server restart. Written in the request's
+    own commit (app.py)."""
+    __tablename__ = "last_replies"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    action: Mapped[int] = mapped_column(Integer)
+    ruv: Mapped[str] = mapped_column(String)
+    status: Mapped[int] = mapped_column(Integer, default=200)
+    body: Mapped[str] = mapped_column(String)
 
 
 # --------------------------------------------------------------------------- multiplayer (party.py)

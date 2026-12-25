@@ -4,6 +4,7 @@ KHUx Private Server - Main FastAPI application.
 Serves both the sqex-bridge.jp session handshake and the encrypted game API (plain HTTP; run.py starts it).
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -37,9 +38,10 @@ logger = logging.getLogger("khux")
 
 from .bridge import bridge_login
 from .crypto import decrypt_request, encrypt
-from .handlers import _resource_md5_cache, _resource_md5_ready, dispatch
+from .handlers import (_resource_md5_cache, _resource_md5_ready, client_error, dispatch, new_day_pending, retryable,
+                       session_timeout)
 from .master import MASTER_JSON_DATA, MASTER_TABLE_NAMES, get_master_encrypted
-from .models import Session, User, create_tables, get_engine, get_session
+from .models import LastReply, Session, User, create_tables, get_engine, get_session
 
 # v1.0.1 path → action index (from server_api.json)
 V1_PATH_MAP = {
@@ -111,7 +113,6 @@ V1_PATH_MAP = {
 # ---------------------------------------------------------------------------
 
 SUPERSEDED_GRACE_S = 6 * 3600     # how long the session a re-login replaced stays usable
-_REPLAY: dict = {}                # user id -> ((user, action, ruv), response json, http status) of the last request
 
 engine = get_engine()
 SessionLocal = get_session(engine)
@@ -279,10 +280,11 @@ def _resolve_action_id(request_path: str, method: str = "GET") -> int:
 # ---------------------------------------------------------------------------
 
 
+# 2026-12-25 untested: DELETE route, sessionTO on bad session/decrypt, exception handler, persistent replay, isNewDayPeriod, 26 waits off-loop
 @app.api_route("/login/{path:path}", methods=["POST"])
 @app.api_route("/login", methods=["POST"])
 @app.api_route("/system/{path:path}", methods=["GET", "POST", "PUT"])
-@app.api_route("/user/{path:path}", methods=["GET", "POST", "PUT"])
+@app.api_route("/user/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 @app.api_route("/user", methods=["GET", "POST", "PUT"])
 @app.api_route("/medal/{path:path}", methods=["GET", "POST", "PUT"])
 @app.api_route("/skill/{path:path}", methods=["GET", "POST", "PUT"])
@@ -321,7 +323,7 @@ async def game_api(
 
     if not x_sqex_hole_nsid:
         logger.warning("!!! No session ID header")
-        return Response(content="Missing session", status_code=401)
+        return _reply(session_timeout())
 
     session = (
         db.query(Session)
@@ -342,14 +344,14 @@ async def game_api(
             if len(newer) == 1 and (datetime.utcnow() - newer[0].created_at).total_seconds() < SUPERSEDED_GRACE_S:
                 session = old
                 logger.info("    superseded nsid %s accepted", x_sqex_hole_nsid)
-    if session is None:
-        return Response(content="Invalid session", status_code=401)
+    user = db.query(User).filter(User.id == session.user_id).first() if session is not None else None
+    if user is None:
+        # the client keeps its nsid and key and never logs in again by itself: send it to the title, whose login
+        # makes a new session (a plain-text 401 has no ret and is re-sent forever)
+        logger.warning("!!! Unknown session %s", x_sqex_hole_nsid)
+        return _reply(session_timeout())
 
     session.last_active_at = datetime.utcnow()
-
-    user = db.query(User).filter(User.id == session.user_id).first()
-    if user is None:
-        return Response(content="User not found", status_code=404)
 
     body = await request.body()
     body_str = body.decode("utf-8")
@@ -359,7 +361,8 @@ async def game_api(
     logger.info("    raw_body(%d): %s", len(body_str), body_str[:300])
 
     # The client always encrypts its parameters once it has a session (no plaintext fallback): a body that
-    # does not decrypt is refused rather than run with empty parameters.
+    # does not decrypt is refused rather than run with empty parameters. Only a new handshake heals a key
+    # mismatch, so the client is sent back to the title.
     action_id = _resolve_action_id(full_path, request.method)
     payload = {}
     if body_str:
@@ -368,38 +371,63 @@ async def game_api(
             logger.info("    decrypted OK: %s", str(payload)[:300])
         except Exception as e:
             logger.warning("    decrypt failed (action %d): %s", action_id, e)
-            from .handlers import build_error
-            response_data = build_error(user, "The request could not be read.")
-            http_status = response_data.pop("__http_status", 200)
-            return StarletteResponse(content=json.dumps(response_data, separators=(",", ":")),
-                                     status_code=http_status, media_type="application/json")
+            db.commit()
+            return _reply(session_timeout(user))
     logger.info("    action_id=%d payload_keys=%s", action_id, list(payload.keys()) if payload else [])
 
-    # A retried request (Client::requestAPI resends it with X-Sqex-Hole-Retry and the same random "ruv") gets
-    # the first answer again instead of running twice (a draw, a purchase, a clear...).
+    if action_id == 26:      # its MD5s come from the startup hashing thread: wait for it off the event loop
+        await asyncio.to_thread(_resource_md5_ready.wait)
+
+    # The client resends a failed request after its error dialog with the same random "ruv" (and
+    # X-Sqex-Hole-Retry: 1); it gets the first answer again instead of running twice (a draw, a purchase, a clear).
     ruv = payload.get("ruv") if isinstance(payload, dict) else None
-    replay_key = (user.id, action_id, ruv) if ruv is not None else None
-    cached = _REPLAY.get(user.id)
-    if replay_key and cached and cached[0] == replay_key:
+    last = db.get(LastReply, user.id)
+    if ruv is not None and last is not None and last.action == action_id and last.ruv == str(ruv):
         logger.info("<<< Replayed action=%d (same ruv %s)", action_id, ruv)
-        resp_json, http_status = cached[1], cached[2]
+        resp_json, http_status = last.body, last.status
     else:
-        response_data = dispatch(action_id, payload, user, db)
+        keep = True
+        try:
+            response_data = dispatch(action_id, payload, user, db)
+        except Exception:
+            logger.exception("!!! action %d failed", action_id)
+            db.rollback()
+            response_data, keep = client_error(action_id, payload, user, "Something went wrong. Please try again."), False
         http_status = response_data.pop("__http_status", 200)    # build_error: the client shows ret.error
+        if http_status != 200 and retryable(action_id, payload):
+            logger.warning("!!! action %d is retryable: error %r sent as a return to the title", action_id,
+                           response_data["ret"].get("error"))
+            response_data, http_status, keep = session_timeout(user), 200, False
+        if response_data["ret"].get("sessionTO"):
+            keep = False
+        elif action_id not in (59, 61) and new_day_pending(user, db):
+            response_data["ret"]["isNewDayPeriod"] = 1
         resp_json = json.dumps(response_data, separators=(",", ":"))
         logger.info("<<< Response action=%d: %s", action_id, resp_json[:4000])
-        if replay_key:
-            _REPLAY[user.id] = (replay_key, resp_json, http_status)
+        if keep and ruv is not None:
+            if last is None:
+                last = LastReply(user_id=user.id)
+                db.add(last)
+            last.action, last.ruv, last.status, last.body = action_id, str(ruv), http_status, resp_json
 
     db.commit()
+    return _reply_raw(resp_json, http_status)
+
+
+# 2026-12-25 untested: new: JSON reply helper
+def _reply(data: dict, status: int = 200):
+    return _reply_raw(json.dumps(data, separators=(",", ":")), status)
+
+
+# 2026-12-25 untested: new: raw JSON reply helper
+def _reply_raw(resp_json: str, status: int = 200):
     resp_bytes = resp_json.encode("utf-8")
-    resp = StarletteResponse(
+    return StarletteResponse(
         content=resp_bytes,
-        status_code=http_status,
+        status_code=status,
         media_type="application/json",
         headers={"Content-Length": str(len(resp_bytes))},
     )
-    return resp
 
 
 @app.get("/event/banner/{name}")

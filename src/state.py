@@ -27,6 +27,9 @@ ITEM_MATERIAL = 5
 ITEM_TITLE = 7
 ITEM_KEYBLADE = 13
 ITEM_AVATAR_PARTS = (18, 19, 20, 23)   # avatar set / parts (rewardId = avatarParts master id)
+# 2026-12-25 untested: new: reward types 12 / 24
+ITEM_SPHERE = 12      # Avatar Board unlock (rewardId = sphereBoardId)
+ITEM_STAMP = 24
 INIT_SPHERE = 25      # initItem category: Avatar Board owned from the start
 INIT_AVATAR_PART = 100  # initItem category: avatar part owned from the start
 
@@ -246,6 +249,21 @@ def titles_since(st, mark):
     return [dict(t) for t in st.get("titles", []) if t["userTitleId"] >= mark]
 
 
+# 2026-12-25 untested: new: mark for granted_since
+def grant_mark(st):
+    """Pass to granted_since() to get the keyblades, avatar parts and titles given in between (their ids only
+    grow); the item lists of an update reply are deltas the client upserts."""
+    return int(st.get("next_keyblade", 1)), int(st.get("next_avatar_part", 1)), title_mark(st)
+
+
+# 2026-12-25 untested: new: keyblades/parts/titles granted since a mark
+def granted_since(st, mark):
+    kb, part, title = mark
+    return {"userKeyblades": [dict(k) for k in st.get("keyblades", []) if k["userKeybladeId"] >= kb],
+            "userAvatarParts": [dict(p) for p in st.get("avatar_parts", []) if p["userAvatarPartsId"] >= part],
+            "userTitles": titles_since(st, title)}
+
+
 def stage_titles(row, mission_ids=None, cleared=True):
     """Title ids a stage gives: clearGetTitle (validClearGetTitle) and first-clear items of type 7 when `cleared`,
     plus the type-7 rewards of the given missions (1-based ids)."""
@@ -437,6 +455,21 @@ def sync_spheres(st, lux_rank, now=None):
         if board_available(row, lux_rank, now):
             added.append(new_sphere(st, row, not needs_buying(row)))
     return added
+
+
+# 2026-12-25 untested: new: reward board, announced by 57 (R2)
+def grant_sphere(st, row):
+    """A board given as a reward (bought). Only 9 reloads the client's boards, so it is also announced by the next
+    /user/sphere/check (take_announced)."""
+    rec = new_sphere(st, row, True)
+    st.setdefault("sphere_announce", []).append(row["sphereBoardId"])
+    return rec
+
+
+# 2026-12-25 untested: new: reward boards for 57 (R2)
+def take_announced(st):
+    """The reward boards not announced yet (each once)."""
+    return [st["spheres"][str(b)] for b in st.pop("sphere_announce", []) if str(b) in st.get("spheres", {})]
 
 
 def needs_buying(row):

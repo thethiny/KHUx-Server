@@ -6,7 +6,9 @@ Shared between app.py and handlers.py to avoid circular imports.
 
 import hashlib
 import json
+import logging
 import os
+import time
 from base64 import b64encode
 
 from .crypto import encrypt
@@ -89,6 +91,15 @@ MASTER_JSON_DATA["evStage"] = _ev_rows()
 for _r in MASTER_JSON_DATA.get("evCampaign") or []:      # unused stageId slots hold garbage in the dump
     _n = max(0, min(int(_r.get("validStageId", 0)), 5))
     _r["stageId"] = list(_r.get("stageId", []))[:_n] + [0] * (5 - _n)
+
+# 2026-12-25 untested: new: evResource guard at load
+# /system/resourceEv (27) serves no event packs: a current evResource row would make the title start a download the
+# reply cannot fill. Every row ends in 2016; keep it that way until the packs are served.
+_now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+for _r in MASTER_JSON_DATA.get("evResource") or []:
+    if str(_r.get("endTime", "")) > _now:
+        logging.getLogger("khux").error("evResource %s ends %s: the client will ask /system/resourceEv for a pack "
+                                        "the server does not have", _r.get("resourceId"), _r.get("endTime"))
 
 # every ranking period gets its own dated row (ranking.dated_rows, GUESS: RK5)
 from .ranking import dated_rows as _dated_rows   # noqa: E402

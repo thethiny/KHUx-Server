@@ -5,7 +5,8 @@ The game client uses AES-256-CBC with a zero IV for all API communication.
 
 v1.0.1 request:  v=<urlencode(base64(AES-CBC-encrypt(json)))>
 v5.0.1 request:  v=<urlencode(base64(AES-CBC-encrypt(json)))>&m=<mode>&i=<session_index>
-Both responses:  urlencode(base64(AES-CBC-encrypt(json)))
+Responses are plain application/json (the client also accepts that once it has a key); master data downloads are
+base64(AES-CBC-encrypt(json)) with the table key (master.py).
 """
 
 import json

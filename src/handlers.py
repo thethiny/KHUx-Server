@@ -1,7 +1,5 @@
 """
-KHUx Private Server — Action handlers for v4.3.1.
-
-Based on decompiled libcocos2dcpp.so (arm64-v8a) analysis.
+KHUx Private Server - action handlers for the v1.0.1 client, one @register(N) per server_api.json action id.
 """
 
 import hashlib
@@ -11,7 +9,7 @@ import os
 import random
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 from sqlalchemy.orm import Session as DBSession
@@ -20,6 +18,7 @@ from .enums import Misc
 from .information import NOTICES
 from .master import MASTER_KEY_HEX, MASTER_TABLE_NAMES, get_master_encrypted
 from .models import Party, PartyApplication, PartyOffer, RaidParticipant, User
+from .models import Session as LoginSession
 from . import state as gstate
 from . import raid as graid
 from . import colosseum as gcol
@@ -52,22 +51,19 @@ def dispatch(action_id: int, request_data: dict, user: Optional[User], db_sessio
 MASTER_REV = 55
 
 
+# 2026-12-25 untested: versionRes defaults to 1
 def build_ret(user: Optional[User] = None) -> dict:
-    """
-    v4.3.1 Ret::parse (sub_67EB98) — 16 required fields.
-    All booleans must be JSON bool, all numbers must be JSON int,
-    serverTime is a Unix timestamp STRING.
-    """
+    """Ret::parse: every key required; booleans JSON bool, numbers JSON int, serverTime a UTC date string."""
     return {
         "isMaintenance": False,
         "sessionTO": False,
         "isNewDayPeriod": 0,
         "versionApp": "1.0.1",
         # DataDownloader downloads resources (misc.mp4/png via /system/resource) only when versionRes !=
-        # AppState's saved resource revision. A fresh install has revision 0, so 0 here means a fresh
-        # install never gets the resources (later screens miss their layouts) - run with KHUX_VERSION_RES=1.
+        # AppState's saved resource revision. A fresh install has revision 0, so 0 here would mean a fresh
+        # install never gets the resources (later screens miss their layouts).
         # The old ">0 re-downloads every session" was /system/resource sending minVersion 0 (fixed there).
-        "versionRes": int(os.environ.get("KHUX_VERSION_RES", "0")),
+        "versionRes": int(os.environ.get("KHUX_VERSION_RES", "1")),
         "versionDat": MASTER_REV,   # bumping forces the master re-download + "update detected" popup
         # menu buttons the client shows: 0x01 party "Invitation code", 0x02 Other menu "Serial code", 0x04 shop
         # benefit (VIP pass: "unlock all Special Quests" button + locked-quest offer) (0x08 KHchi avatar link,
@@ -79,12 +75,56 @@ def build_ret(user: Optional[User] = None) -> dict:
     }
 
 
+# 2026-12-25 untested: docstring: only for non-retryable actions
 def build_error(user: Optional[User], message: str) -> dict:
     """An error the client shows as-is: HTTP 400 + a valid ret with ret.error (Ret::parse; Client::parseResponse
-    -> status 4 -> handleError shows ret.error; verifyResponse is skipped). app.py pops __http_status."""
+    -> status 4 -> handleError shows ret.error; verifyResponse is skipped). app.py pops __http_status.
+    Only for NON_RETRYABLE actions: see client_error."""
     resp = {"ret": dict(build_ret(user), error=message)}
     resp["__http_status"] = 400
     return resp
+
+
+# Actions the client does not re-send after a status-4 error (APIManager.retryable 0). After the error dialog every
+# other action is re-sent with the same parameters, so a 400 there loops "error -> resend -> error" forever.
+# 2026-12-25 untested: new: actions the client does not re-send after a 400
+NON_RETRYABLE = {2, 3, 4, 31, 33, 34, 35, 36, 41, 47, 51, 62, 67, 69, 71, 72, 74, 75, 79, 82, *range(84, 96), 97, 98,
+                 103, 111, 112, 116, 133, 134, 136, 139, 141, 142, 143}
+
+
+# 2026-12-25 untested: new: client retry rule per action
+def retryable(action_id: int, request_data: Optional[dict] = None) -> bool:
+    if action_id == 78:                      # retryable only without partyId (viewing another party is not)
+        return not (request_data or {}).get("partyId")
+    return action_id not in NON_RETRYABLE
+
+
+# 2026-12-25 untested: new: sessionTO reply (back to title)
+def session_timeout(user: Optional[User] = None) -> dict:
+    """ret.sessionTO: the client drops the request without a dialog and returns to the title (text 109010001);
+    the next login runs the handshake again. The only answer that ends a retryable request for good."""
+    return {"ret": dict(build_ret(user), sessionTO=True)}
+
+
+# 2026-12-25 untested: new: 400 or sessionTO by retryability
+def client_error(action_id: int, request_data: Optional[dict], user: Optional[User], message: str) -> dict:
+    """A refusal the client can leave: the message for a non-retryable action, else back to the title."""
+    return session_timeout(user) if retryable(action_id, request_data) else build_error(user, message)
+
+
+# 2026-12-25 untested: new: isNewDayPeriod from last_login_at (R1)
+def new_day_pending(user: Optional[User], db_session: DBSession) -> bool:
+    """ret.isNewDayPeriod: the login-bonus day changed since the player's last login (59 sets last_login_at; before
+    that, the newest session's time). The client then returns to the title when the screen is calm, and the login
+    that follows reports the new day (login bonus). Not during the tutorial."""
+    if not user or not user.tutorial_done:
+        return False
+    at = user.last_login_at
+    if at is None:
+        latest = (db_session.query(LoginSession.created_at).filter(LoginSession.user_id == user.id)
+                  .order_by(LoginSession.created_at.desc()).first())
+        at = latest[0] if latest else None
+    return at is not None and _bonus_day(at=at.replace(tzinfo=timezone.utc).timestamp()) != _bonus_day()
 
 
 def build_response(user: Optional[User] = None, **extra) -> dict:
@@ -498,7 +538,8 @@ def _user_obj(user: Optional[User]) -> dict:
 
 
 # 36 / 37: verifyResponse runs User::parse ("userData") then UserDetail::parse (case 36/37 -> LABEL_24 -> 30)
-@register(36)  # POST /user/name/update {name, comment}
+# 2026-12-25 untested: comment only: real path /user/update
+@register(36)  # POST /user/update {name, comment}
 def handle_name_update(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     name, comment = request_data.get("name"), request_data.get("comment")
     logger.info("NAME UPDATE: name=%r comment=%r", name, comment)
@@ -637,13 +678,16 @@ def _make_invite_code(db_session: DBSession) -> str:
             return code
 
 
+# 2026-12-25 untested: short of Jewels -> error
 @register(69)  # POST /union/change
 def handle_union_change(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # verifyResponse case 69 needs userData.userDetail + userStone (it failed with ret only). The client refuses
     # while in a party and charges misc 114 (100) Jewels, checking the balance itself (GUESS: U1 - every change).
     union_id = int(request_data.get("unionId", 1) or 1)
     logger.info("UNION CHANGE: %s", union_id)
-    if user and union_id != user.union_id and _spend_jewels(user, _misc(114, 100)):
+    if user and union_id != user.union_id:
+        if not _spend_jewels(user, _misc(114, 100)):
+            return build_error(user, "You don't have enough Jewels.")
         user.union_id = union_id
         db_session.add(user)
         # the week's Lux no longer counts (2016 guide: "will be reset to zero and not count towards the week's
@@ -747,18 +791,22 @@ def _popup_flag(user: Optional[User], db_session: DBSession, add: int = 0) -> in
     return flag
 
 
+# 2026-12-25 untested: stores request isFinished
 @register(65)  # PUT /tutorial/status
 def handle_tutorial_status_put(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # body is {phase} (tutorial step; order 50,100,200,210,220,300,400,410,500,600,700,710,995 per the
     # client's table at 0xDEC5F0) or {popupFlag} (a guide popup seen)
     phase = request_data.get("phase")
     flag = request_data.get("popupFlag", 0)
-    logger.info("TUTORIAL STATUS PUT: phase=%s popupFlag=%s", phase, flag)
+    logger.info("TUTORIAL STATUS PUT: phase=%s popupFlag=%s isFinished=%s", phase, flag, request_data.get("isFinished"))
     if user and phase is not None:
         if phase > user.tutorial_phase:
             user.tutorial_phase = phase
         if phase >= 995:
             user.tutorial_done = True
+    if user and request_data.get("isFinished"):
+        user.tutorial_done = True
+    if user:
         db_session.add(user)
     return build_response(user, phase=user.tutorial_phase if user else (phase or 0),
                           popupFlag=_popup_flag(user, db_session, flag), isFinished=_tutorial_finished(user))
@@ -843,6 +891,7 @@ def _fusion_cost(base: dict, base_row: dict, n: int) -> int:
     return cost
 
 
+# 2026-12-25 untested: unknown base -> client_error (sessionTO)
 @register(53)  # POST /user/medal/enhance (fusion)
 def handle_medal_enhance(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {baseUserMedalId, componentUserMedalIds, isOverwriteSkill}
@@ -853,8 +902,8 @@ def handle_medal_enhance(request_data: dict, user: Optional[User], db_session: D
     comps = set(request_data.get("componentUserMedalIds", [])) - {base_id}
     with gstate.State(user, db_session) as st:
         base = next((m for m in st["medals"] if m["userMedalId"] == base_id), None)
-        if base is None:
-            return build_error(user, "That Medal is no longer available.")
+        if base is None:             # the client's list is out of step (53 is retryable: back to the title)
+            return client_error(53, request_data, user, "That Medal is no longer available.")
         before = dict(base)
         base_row = _medal_row(base["medalId"])
         cost = _fusion_cost(base, base_row, len(comps))      # from the base as it was, like the client's preview
@@ -914,6 +963,7 @@ def handle_gacha_list(request_data: dict, user: Optional[User], db_session: DBSe
     return build_response(user, gachaList=entries)
 
 
+# 2026-12-25 untested: refusals are errors, spend via _spend_jewels
 @register(71)  # POST /gacha/draw
 def handle_gacha_draw(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {drawMedalTypeId, count}; the banner decides how many medals one purchase gives
@@ -922,20 +972,15 @@ def handle_gacha_draw(request_data: dict, user: Optional[User], db_session: DBSe
     b = _TUTORIAL_BANNER if tutorial else gacha.banner(draw_type_id)
     if b is None or (not tutorial and not gacha.unlocked(b, _quests_cleared(user, db_session))):
         logger.warning("GACHA DRAW refused: banner %s not available", draw_type_id)
-        b, ids = None, []
-    elif user and not tutorial and (user.free_stone or 0) + (user.pay_stone or 0) < b["price"]:
+        return build_error(user, "This draw is not available.")
+    # Jewels only (no real money on the private server). The tutorial draw costs its 300 too (the starting
+    # Jewels) but is never refused: the guide cannot go on without it.
+    price = min(b["price"], (user.free_stone or 0) + (user.pay_stone or 0)) if tutorial else b["price"]
+    if not _spend_jewels(user, price):
         logger.warning("GACHA DRAW refused: %s Jewels needed", b["price"])
-        b, ids = None, []
-    else:
-        ids = gacha.draw(b)
-    if user and b:
-        # Jewels only (no real money on the private server); free Jewels are spent first. The tutorial draw costs
-        # its 300 too (the starting Jewels; never below 0)
-        price = b["price"]
-        free = min(user.free_stone or 0, price)
-        user.free_stone = (user.free_stone or 0) - free
-        user.pay_stone = max((user.pay_stone or 0) - (price - free), 0)
-        db_session.add(user)
+        return build_error(user, "You don't have enough Jewels.")
+    db_session.add(user)
+    ids = gacha.draw(b)
     with gstate.State(user, db_session) as st:
         owned = {m["medalId"] for m in st["medals"]}
         drawn = [gstate.add_medal(st, mid) for mid in ids]
@@ -1170,16 +1215,18 @@ def _raid_rewards(user: Optional[User], db_session: DBSession, with_users: bool)
     return out
 
 
+# 2026-12-25 untested: rewards granted before userPoint
 @register(110)  # GET /raid/reward/151101
 def handle_raid_reward(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, userData={"userPoint": _user_point(user)},
-                          raidRewards=_raid_rewards(user, db_session, with_users=False))
+    rewards = _raid_rewards(user, db_session, with_users=False)      # granted before userPoint is read
+    return build_response(user, userData={"userPoint": _user_point(user)}, raidRewards=rewards)
 
 
+# 2026-12-25 untested: rewards granted before userPoint
 @register(109)  # GET /raid/reward
 def handle_raid_reward_all(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
-    return build_response(user, userData={"userPoint": _user_point(user)},
-                          raidRewards=_raid_rewards(user, db_session, with_users=True))
+    rewards = _raid_rewards(user, db_session, with_users=True)
+    return build_response(user, userData={"userPoint": _user_point(user)}, raidRewards=rewards)
 
 
 @register(111)  # GET /raid/member {raidId}
@@ -1200,6 +1247,7 @@ def handle_raid_member(request_data: dict, user: Optional[User], db_session: DBS
                           mvpUserId=(_raid_mvp(db_session, row.id) if row else 0) or (user.id if user else 0))
 
 
+# 2026-12-25 untested: boss no longer active -> error
 @register(112)  # POST /raid/start {raidId, supportUserId, userKeybladeId}
 def handle_raid_start(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # The boss may be the player's own or a party member's (/raid/list). The fighter becomes a participant.
@@ -1216,6 +1264,14 @@ def handle_raid_start(request_data: dict, user: Optional[User], db_session: DBSe
         logger.info("RAID RESUME: %s", request_data)
     row = graid.by_id(db_session, request_data.get("raidId")) or graid.own(db_session, uid)
     raid = graid.load(row) if row else None
+    if raid is None or raid["status"] != graid.RAID_STATUS_ACTIVE:
+        # escaped or defeated between /raid/list and here (112 is not retryable)
+        if row:
+            graid.save(row, raid)
+        if resume:
+            with gstate.State(user, db_session) as st:
+                st.pop("raid_playing", None)
+        return build_error(user, "This Raid Boss is no longer available.")
     if row:
         graid.participant(db_session, row.id, uid)
         with gstate.State(user, db_session) as st:
@@ -1406,14 +1462,16 @@ def _stage_resumption(user=None, db_session=None) -> dict:
     return out
 
 
+# 2026-12-25 untested: no open quest -> empty clear, reply via _stage_clear_reply
 @register(106)  # POST /stage/clear
 def handle_stage_clear(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # The clear request has no stageId: it is the stage /stage/start (103) opened. Each start counts one clear;
-    # a clear with no start before it (a repeat) is refused instead of counted again.
+    # a clear with no start before it (a repeat) grants nothing and answers the current state (106 is retryable:
+    # an error would be re-sent forever).
     stage_id = user.current_stage_id if user else 0
     if not stage_id:
-        logger.warning("STAGE CLEAR without a stage start: refused (payload=%s)", request_data)
-        return build_error(user, "This quest has already been cleared.")
+        logger.warning("STAGE CLEAR without a stage start: nothing granted (payload=%s)", request_data)
+        return _stage_clear_reply(user, db_session)
     user.current_stage_id = 0
     db_session.add(user)
     logger.info("STAGE CLEAR: stageId=%s payload=%s", stage_id, request_data)
@@ -1506,23 +1564,29 @@ def handle_stage_clear(request_data: dict, user: Optional[User], db_session: DBS
         if stage_id in gstate.story_order():
             user.last_clear_stage_id = max(user.last_clear_stage_id or 0, stage_id)
         db_session.add(user)
+    return _stage_clear_reply(user, db_session, reward_medals, first_clear, materials, new_medals, new_titles)
+
+
+# 2026-12-25 untested: new: shared 106 reply builder
+def _stage_clear_reply(user: Optional[User], db_session: DBSession, reward_medals=(), first_clear=0, materials=(),
+                       new_medals=(), new_titles=()) -> dict:
     return build_response(user,
         userData={
             "userPoint": _user_point(user),
             "userDetail": _user_detail(user),
             "stageResumption": _stage_resumption(user, db_session),
         },
-        userStone={"freeStone": user.free_stone if user else 300, "payStone": user.pay_stone if user else 0},
+        userStone=_user_stone(user),
         # objects, not ids (StageClear::parse runs Reward::init on each: rewardkind IsInt, userMedalId IsUint64,
         # display IsInt). The 1.0.1 client never reads the records back (only firstClearFlag, which it writes over
         # byte 0 of the same buffer); the result screen builds its reward rows from the stage master instead.
-        stageRewardUserMedalIds=reward_medals,
+        stageRewardUserMedalIds=list(reward_medals),
         firstClearFlag=first_clear,
-        userMaterials=materials,
-        userMedals=new_medals,
+        userMaterials=list(materials),
+        userMedals=list(new_medals),
         userSkills=[],
         # newly obtained titles: StageClear::parse keeps them for SceneBattleResult's "title obtained" popup
-        userTitles=new_titles,
+        userTitles=list(new_titles),
         userKeyblades=_user_keyblades(user, db_session),
     )
 
@@ -1561,11 +1625,16 @@ def _misc(misc_id: int, default: int) -> int:
     return next((m["value"] for m in MASTER_JSON_DATA.get("misc", []) if m.get("miscId") == misc_id), default)
 
 
+# 2026-12-25 untested: medal box overflow to presents, type 11 via _add_lux, types 12/24
 def _grant(user: Optional[User], st: dict, rtype: int, rid: int, num: int) -> list:
     """Give a reward (stage first-clear / mission). Types per SceneUtil::setItemImageData; returns new medals."""
     logger.info("  REWARD type=%s id=%s num=%s", rtype, rid, num)
     if rtype == gstate.ITEM_MEDAL:
-        return [gstate.add_medal(st, rid) for _ in range(max(num, 1))]
+        n = max(num, 1)
+        if len(st["medals"]) + n > _max_medal(user):        # the medal box is full: kept in the present box (47)
+            add_present(st, rtype, rid, n, "Medal Box Full")
+            return []
+        return [gstate.add_medal(st, rid) for _ in range(n)]
     if rtype == gstate.ITEM_MATERIAL:
         gstate.add_material(st, rid, num)
     elif rtype == gstate.ITEM_TITLE:
@@ -1575,6 +1644,14 @@ def _grant(user: Optional[User], st: dict, rtype: int, rid: int, num: int) -> li
     elif rtype == gstate.ITEM_KEYBLADE:
         for _ in range(max(num, 1)):
             gstate.add_keyblade(st, rid)
+    elif rtype == gstate.ITEM_SPHERE:
+        row = gstate.sphere_row(rid)
+        if row and str(rid) not in st.setdefault("spheres", {}):
+            gstate.grant_sphere(st, row)
+    elif rtype == gstate.ITEM_STAMP:
+        pass                     # every player owns every stamp already (chat.stamp_ids, GUESS: CH1)
+    elif user and rtype == 11:
+        _add_lux(user, num)      # through the ranking ledger and the rank-up coins
     elif rtype in gstate.ITEM_AVATAR_PARTS:
         # unique per player; callers collect new ones by userAvatarPartsId (they only grow)
         if gstate.add_avatar_part(st, rid) is None:
@@ -1582,21 +1659,19 @@ def _grant(user: Optional[User], st: dict, rtype: int, rid: int, num: int) -> li
     elif user and rtype in _POINT_REWARDS:
         col = _POINT_REWARDS[rtype]
         setattr(user, col, (getattr(user, col) or 0) + num)
-        if rtype == 11:
-            user.total_lux += num
-            user.lux_rank = user.level = _lux_rank(user)
     else:
         logger.warning("  REWARD type %s not granted yet", rtype)
     return []
 
 
 # reward type -> User column. Names from the client's own text (SceneUtil::setItemImageData -> TextData):
-# 2 Jewel, 4 Munny, 6 Friend Point, 8 Attack Prize, 9 HP Prize, 10 Raid Points, 11 Lux, 14 Avatar Coins,
-# 15 Event Coins, 16 Raid Coins, 17 Coliseum Coins. Not points: 3 medal, 5 material, 7 title, 12 avatar board
+# 2 Jewel, 4 Munny, 6 Friend Point, 8 Attack Prize, 9 HP Prize, 10 Raid Points, 14 Avatar Coins, 15 Event Coins,
+# 16 Raid Coins, 17 Coliseum Coins. Not columns: 3 medal, 5 material, 7 title, 11 Lux (_add_lux), 12 avatar board
 # unlock, 13 keyblade, 18/19/20/23 avatar parts, 24 stamp.
+# 2026-12-25 untested: type 11 removed (goes through _add_lux)
 _POINT_REWARDS = {
     2: "free_stone", 4: "money", 6: "kizuna_point", 8: "attack", 9: "hp_prize", 10: "raid_point",
-    11: "lux", 14: "sphere_point", 15: "stage_sphere_point", 16: "raid_sphere_point",
+    14: "sphere_point", 15: "stage_sphere_point", 16: "raid_sphere_point",
     17: "colosseum_sphere_point",
 }
 
@@ -1687,6 +1762,7 @@ def handle_medal_sell(request_data: dict, user: Optional[User], db_session: DBSe
                           sellUserMedalIds=sold_ids)
 
 
+# 2026-12-25 untested: unknown keyblade / short of Jewels -> error
 @register(51)  # POST /keyblade/burst/max
 def handle_keyblade_burst_max(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {userKeybladeId}; cost misc 120 Jewels (StartDeckEditDialog::openAbilityMaxPopup)
@@ -1694,19 +1770,19 @@ def handle_keyblade_burst_max(request_data: dict, user: Optional[User], db_sessi
     kid = request_data.get("userKeybladeId")
     cost = _misc(120, 30)
     with gstate.State(user, db_session) as st:
-        kb = next(k for k in st["keyblades"] if k["userKeybladeId"] == kid)
+        kb = next((k for k in st["keyblades"] if k["userKeybladeId"] == kid), None)
+        if kb is None:
+            return build_error(user, "That Keyblade is no longer available.")
+        if not _spend_jewels(user, cost):
+            return build_error(user, "You don't have enough Jewels.")
         kb["burst"] = _master_row("keyblade", "keybladeId", kb["keybladeId"]).get("maxBurstGauge", 0) * 10000
         kb = dict(kb)
-    if user:
-        # free Jewels are spent before paid ones (user)
-        free = min(user.free_stone or 0, cost)
-        user.free_stone = (user.free_stone or 0) - free
-        user.pay_stone = max((user.pay_stone or 0) - (cost - free), 0)
-        db_session.add(user)
+    db_session.add(user)
     logger.info("KEYBLADE BURST MAX: %s -> burst %d (-%d jewels)", kid, kb["burst"], cost)
     return build_response(user, userStone=_user_stone(user), userKeyblade=kb)
 
 
+# 2026-12-25 untested: unknown keyblade answers current state
 @register(52)  # POST /keyblade/enhance
 def handle_keyblade_enhance(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {userKeybladeId}. SceneDeckEdit::updateKeyBladePanel: needs needMaterialNum[i] of
@@ -1714,10 +1790,10 @@ def handle_keyblade_enhance(request_data: dict, user: Optional[User], db_session
     # response: userKeyblades[], userMaterials[], userTitles[]
     kid = request_data.get("userKeybladeId")
     with gstate.State(user, db_session) as st:
-        kb = next(k for k in st["keyblades"] if k["userKeybladeId"] == kid)
-        row = _master_row("keyblade", "keybladeId", kb["keybladeId"])
+        kb = next((k for k in st["keyblades"] if k["userKeybladeId"] == kid), None)
+        row = _master_row("keyblade", "keybladeId", kb["keybladeId"]) if kb else {}
         need = [(row["needMaterialId"][i], row["needMaterialNum"][i]) for i in range(row.get("validNeedMaterial", 0))]
-        if row.get("evolveId") and all(st["materials"].get(str(m), 0) >= n for m, n in need):
+        if kb and row.get("evolveId") and all(st["materials"].get(str(m), 0) >= n for m, n in need):
             for m, n in need:
                 st["materials"][str(m)] -= n
             logger.info("KEYBLADE ENHANCE: %s %s -> %s", kid, kb["keybladeId"], row["evolveId"])
@@ -1729,6 +1805,7 @@ def handle_keyblade_enhance(request_data: dict, user: Optional[User], db_session
     return build_response(user, userKeyblades=keyblades, userMaterials=materials, userTitles=[])
 
 
+# 2026-12-25 untested: unknown base -> client_error (sessionTO)
 @register(54)  # POST /user/medal/evolve
 def handle_medal_evolve(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {baseUserMedalId, attachmentMedalIds}. SceneEvolveMedal::init: costs medal.evolveMoney, becomes
@@ -1738,7 +1815,9 @@ def handle_medal_evolve(request_data: dict, user: Optional[User], db_session: DB
     base_id = request_data.get("baseUserMedalId")
     attach = list(request_data.get("attachmentMedalIds", []))
     with gstate.State(user, db_session) as st:
-        base = next(m for m in st["medals"] if m["userMedalId"] == base_id)
+        base = next((m for m in st["medals"] if m["userMedalId"] == base_id), None)
+        if base is None:             # the client's list is out of step (54 is retryable: back to the title)
+            return client_error(54, request_data, user, "That Medal is no longer available.")
         before = dict(base)
         row = _master_row("medal", "medalId", base["medalId"])
         if row.get("evolveId"):
@@ -1866,6 +1945,7 @@ def add_present(st: dict, rtype: int, rid: int, num: int, comment: str, limit: s
     return pr
 
 
+# 2026-12-25 untested: new items via state.granted_since
 @register(47)  # POST /user/present/receive
 def handle_present_receive(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {receivePresentIds: [...]} (one, or every listed id for "receive all").
@@ -1874,9 +1954,7 @@ def handle_present_receive(request_data: dict, user: Optional[User], db_session:
     # present as received). Medals stay in the box when the medal box is full (userDetail maxMedal).
     ids = set(request_data.get("receivePresentIds", []))
     with gstate.State(user, db_session) as st:
-        kb_before = {k["userKeybladeId"] for k in st["keyblades"]}
-        parts_before = {p["userAvatarPartsId"] for p in st.get("avatar_parts", [])}
-        title_mark = gstate.title_mark(st)
+        mark = gstate.grant_mark(st)
         new_medals, kept = [], []
         for pr in _present_list(st):
             if pr["userPresentId"] not in ids:
@@ -1887,17 +1965,15 @@ def handle_present_receive(request_data: dict, user: Optional[User], db_session:
                 continue
             new_medals += _grant(user, st, pr["resourceType"], pr["resourceId"], pr["number"])
         st["presents"] = kept
-        new_keyblades = [k for k in st["keyblades"] if k["userKeybladeId"] not in kb_before]
-        new_parts = [p for p in _avatar_parts(st) if p["userAvatarPartsId"] not in parts_before]
-        new_titles = gstate.titles_since(st, title_mark)
+        granted = gstate.granted_since(st, mark)
         materials = gstate.materials_list(st)
     if user:
         db_session.add(user)
     logger.info("PRESENT RECEIVE: %s -> %d left", sorted(ids), len(kept))
     return build_response(user,
         userData={"userPoint": _user_point(user)}, userStone=_user_stone(user),
-        userMaterials=materials, userMedals=new_medals, userSkills=[], userKeyblades=new_keyblades,
-        userAvatarParts=new_parts, userTitles=new_titles, lastUserPresentIds=[pr["userPresentId"] for pr in kept])
+        userMaterials=materials, userMedals=new_medals, userSkills=[], **granted,
+        lastUserPresentIds=[pr["userPresentId"] for pr in kept])
 
 
 OPTION_KEYS = ("isNoticeAp", "isNoticeHelp", "isNoticeEvent")
@@ -1924,6 +2000,12 @@ def handle_user_option_update(request_data: dict, user: Optional[User], db_sessi
 @register(140)  # GET /user/link
 def handle_user_link(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     return build_response(user, linkInfos=[])
+
+
+# 2026-12-25 untested: new: 141 answers an error
+@register(141)  # PUT /user/link {accessToken, platformType}: no social networks here (141 is not retryable)
+def handle_user_link_update(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
+    return build_error(user, "Account linking is not available.")
 
 
 # ---------------------------------------------------------------------------
@@ -2303,6 +2385,7 @@ def _apply_masu_reward(user: Optional[User], st: dict, masu: dict, idx: int) -> 
     return []
 
 
+# 2026-12-25 untested: grant only on checkType 1/2, announces reward boards (R2)
 @register(57)  # POST /user/sphere/check
 def handle_sphere_check(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {checkType} (APIManager::executeUserSphereCheck(SphereLockType)): 1 from the map / result screen
@@ -2312,9 +2395,10 @@ def handle_sphere_check(request_data: dict, user: Optional[User], db_session: DB
     # (userSphere.userSphereDatas, no notChargedSphereBoardIds) - each record is setSphere'd into the owned map
     # and its sphereBoardId added to AppState's NEW board ids (sub_4C17D4). So: send only boards granted now.
     check_type = _as_int(request_data.get("checkType"), 1)
+    opened = check_type in (1, 2)        # the client reads the new boards only for 1 / 2, the closed ones otherwise
     with gstate.State(user, db_session) as st:
-        closed = gstate.close_spheres(st) if check_type >= 3 else []
-        added = gstate.sync_spheres(st, _lux_rank(user))
+        closed = [] if opened else gstate.close_spheres(st)
+        added = gstate.sync_spheres(st, _lux_rank(user)) + gstate.take_announced(st) if opened else []
         added = [dict(b, unlockMasuIds=list(b["unlockMasuIds"])) for b in added]
     if added or closed:
         logger.info("SPHERE CHECK %s: new %s closed %s", check_type, [b["sphereBoardId"] for b in added], closed)
@@ -2326,6 +2410,7 @@ def handle_sphere_check(request_data: dict, user: Optional[User], db_session: DB
     )
 
 
+# 2026-12-25 untested: new items via state.granted_since
 @register(42)  # POST /user/sphere/update
 def handle_sphere_update(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {sphereBoardId, releaseMasuId} (APIManager::executeUserSphereUpdate sends only the first node of
@@ -2340,8 +2425,7 @@ def handle_sphere_update(request_data: dict, user: Optional[User], db_session: D
     node = _as_int(request_data.get("releaseMasuId"))
     new_medals = []
     with gstate.State(user, db_session) as st:
-        parts_before = {p["userAvatarPartsId"] for p in st.get("avatar_parts", [])}
-        title_mark = gstate.title_mark(st)
+        mark = gstate.grant_mark(st)
         rec = st["spheres"].get(str(board_id))
         row = gstate.sphere_row(board_id)
         masu = gstate.sphere_masu(row)
@@ -2377,19 +2461,17 @@ def handle_sphere_update(request_data: dict, user: Optional[User], db_session: D
                 new_medals += _apply_masu_reward(user, st, masu, gstate.SPHERE_COMPLETE_MASU - 1)
         boards = [dict(rec, unlockMasuIds=list(rec["unlockMasuIds"]))] if rec else []
         materials = gstate.materials_list(st)
-        keyblades = st["keyblades"]
-        new_parts = [p for p in _avatar_parts(st) if p["userAvatarPartsId"] not in parts_before]
-        new_titles = gstate.titles_since(st, title_mark)
+        granted = dict(gstate.granted_since(st, mark), userKeyblades=st["keyblades"])
     if user:
         db_session.add(user)
     return build_response(user,
         userData={"userPoint": _user_point(user), "userDetail": _user_detail(user)},
         userSphere=_user_sphere(boards),
-        userMaterials=materials, userMedals=new_medals, userSkills=[], userKeyblades=keyblades,
-        userAvatarParts=new_parts, userTitles=new_titles,
+        userMaterials=materials, userMedals=new_medals, userSkills=[], **granted,
     )
 
 
+# 2026-12-25 untested: always sends userSphere
 @register(68)  # POST /user/sphere/buy
 def handle_sphere_buy(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # request {sphereBoardId} (APIManager::executeUserSphereBuy, from SceneSphereBoardSelect::openBoardBuyDialog
@@ -2414,11 +2496,14 @@ def handle_sphere_buy(request_data: dict, user: Optional[User], db_session: DBSe
                 rec = gstate.new_sphere(st, row, True)
             rec["isBuy"] = 1
             logger.info("SPHERE BUY: %s (-%s Jewels)", board_id, row.get("price"))
-        board = dict(rec, unlockMasuIds=list(rec["unlockMasuIds"])) if rec else None
+        # case 68 needs one Sphere even for a refusal (68 is retryable): the board as owned, else unbought
+        board = dict(rec, unlockMasuIds=list(rec["unlockMasuIds"])) if rec else {
+            "userSphereBoardId": 0, "sphereBoardId": board_id or 0, "isBuy": 0, "status": gstate.SPHERE_NEW,
+            "unlockMasuIds": [], "getDatetime": gstate.now()}
     if user:
         db_session.add(user)
-    extra = {"userSphere": board} if board else {}
-    return build_response(user, userStone=_user_stone(user), userData={"userDetail": _user_detail(user)}, **extra)
+    return build_response(user, userStone=_user_stone(user), userData={"userDetail": _user_detail(user)},
+                          userSphere=board)
 
 
 def _ticker_texts() -> list:
@@ -2569,22 +2654,23 @@ def _ranking_flags(user: Optional[User], db_session: DBSession) -> dict:
     return flags
 
 
+# 2026-12-25 untested: root userData/userStone, filled item lists
 @register(130)  # GET /ranking/reward/check {type}
 def handle_ranking_reward_check(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # RankingReward::parse (0x4AD04C): lastRankingResults[] {lastRankingId, lastRank, lastUnionRank} (one popup
     # each; the client picks the reward row from master data itself), rankingRewardIds[] (no reader),
     # openRankingIds[] (the ranking open now: Party title dates, the reward-list button). verifyResponse case 130
     # then reads "rankingReward": [] = nothing, else an object with userMedals / userSkills / userAvatarParts /
-    # userMaterials / userKeyblades / userTitles (+ userData.userPoint) - the items granted NOW, exactly the row
-    # the popup shows. type: 1 Lux weekly/monthly, 2 Party, 3 Coliseum, 4 Lux.
+    # userMaterials / userKeyblades / userTitles - the items granted NOW, exactly the row the popup shows - and its
+    # userData.userPoint / userStone, read only when the ROOT carries userData / userStone too.
+    # type: 1 Lux weekly/monthly, 2 Party, 3 Coliseum, 4 Lux.
     rtype = int(request_data.get("type", 0) or 0)
     cats = granking.TYPE_CATEGORIES.get(rtype, ())
     results, reward_ids, granted = [], [], None
     if user:
         _ranking_close(db_session)
         with gstate.State(user, db_session) as st:
-            title_mark = gstate.title_mark(st)
-            parts_before = {p["userAvatarPartsId"] for p in st.get("avatar_parts", [])}
+            mark = gstate.grant_mark(st)
             medals = []
             for r in st.get("ranking_results", []):
                 if r["category"] not in cats or r["status"] != "announced":
@@ -2597,16 +2683,16 @@ def handle_ranking_reward_check(request_data: dict, user: Optional[User], db_ses
                     for rtype_, rid, num, _skt, _ski, _skl in granking.reward_items(r["rewardId"]):
                         medals += _grant(user, st, rtype_, rid, num)     # medal preset skills: not modelled
             if results:
-                granted = {"userMedals": medals, "userSkills": [], "userMaterials": [], "userKeyblades": [],
-                           "userAvatarParts": [p for p in _avatar_parts(st)
-                                               if p["userAvatarPartsId"] not in parts_before],
-                           "userTitles": gstate.titles_since(st, title_mark)}
-        if results:
-            db_session.add(user)
-            granted["userData"] = {"userPoint": _user_point(user)}
-            logger.info("RANKING REWARD: type %s -> %s (reward rows %s)", rtype, results, reward_ids)
+                granted = {"userMedals": medals, "userSkills": [], "userMaterials": gstate.materials_list(st),
+                           **gstate.granted_since(st, mark)}
+    points = {}
+    if results:
+        db_session.add(user)
+        points = {"userData": {"userPoint": _user_point(user)}, "userStone": _user_stone(user)}
+        granted.update(points)
+        logger.info("RANKING REWARD: type %s -> %s (reward rows %s)", rtype, results, reward_ids)
     return build_response(user, lastRankingResults=results, rankingRewardIds=reward_ids,
-                          openRankingIds=granking.open_ranking_ids(rtype), rankingReward=granted or [])
+                          openRankingIds=granking.open_ranking_ids(rtype), rankingReward=granted or [], **points)
 
 
 def _colosseum_ranking(user: Optional[User], db_session: DBSession, key: str) -> dict:
@@ -2678,10 +2764,12 @@ def handle_user_album(request_data: dict, user: Optional[User], db_session: DBSe
                           userAlbumChallenge=[])
 
 
-def _bonus_day(offset_days: int = 0) -> str:
+# 2026-12-25 untested: at argument for another moment
+def _bonus_day(offset_days: int = 0, at: Optional[float] = None) -> str:
     # the day turns over at 12:00 SERVER LOCAL time (user, 2026-10-14; the wiki's "11:00 UTC" was just the EN
-    # server's own clock); offset_days -1 = the previous server day
-    return time.strftime("%Y-%m-%d", time.localtime(time.time() - 12 * 3600 + offset_days * 86400))
+    # server's own clock); offset_days -1 = the previous server day; at = another moment (epoch seconds)
+    return time.strftime("%Y-%m-%d", time.localtime((time.time() if at is None else at) - 12 * 3600
+                                                    + offset_days * 86400))
 
 
 def _login_rows(bonus_type: int) -> list:
@@ -2902,13 +2990,15 @@ def _party_reply(user: Optional[User], db_session: DBSession, **extra) -> dict:
     return build_response(user, **gparty.with_party(db_session, user.id if user else 0), **extra)
 
 
+# 2026-12-25 untested: disbanded party -> error
 @register(78)  # GET /party {partyId (only when viewing another party)}
 def handle_party(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     pid = int(request_data.get("partyId", 0) or 0)
     if pid:
         p = db_session.get(Party, pid)
-        if p:
-            return build_response(user, **_party_ex(db_session, p))
+        if p is None:                # disbanded since the client listed it (78 with partyId is not retryable)
+            return build_error(user, "This party no longer exists.")
+        return build_response(user, **_party_ex(db_session, p))
     return _party_reply(user, db_session)
 
 
@@ -3425,6 +3515,7 @@ def handle_purchase_prepare(request_data: dict, user: Optional[User], db_session
     return build_response(user, bridgeTransId=tid)
 
 
+# 2026-12-25 untested: userBenefits only this purchase's
 @register(73)  # POST /purchase/finish {bridgeTransId, purchaseData (base64 store json), dataSignature}
 def handle_purchase_finish(request_data: dict, user: Optional[User], db_session: DBSession) -> dict:
     # verifyResponse case 73: userData.userPoint, userStone, paymentInfo, userBenefits (appended by the client),
@@ -3442,20 +3533,20 @@ def handle_purchase_finish(request_data: dict, user: Optional[User], db_session:
             except (ValueError, TypeError):
                 pid = None
         row = _shop_row(pid) if pid and tid not in p["done"] else {}
+        granted = []      # userBenefits is appended to the client's list: only what this purchase adds
         if row and user:
             p["done"].append(tid)
             user.free_stone = (user.free_stone or 0) + int(row.get("number", 0)) + int(row.get("bonus", 0))
             st["skip_tickets"] = int(st.get("skip_tickets", 0)) + int(row.get("stageSkipTicket", 0))
             if row.get("benefitId"):
                 st.setdefault("benefits", {})[str(row["benefitId"])] = _benefit_end()
+                granted.append({"benefitId": int(row["benefitId"]), "endDatetime": _benefit_end()})
             db_session.add(user)
             logger.info("PURCHASE: %s (transaction %s) -> +%s Jewels, benefit %s", pid, tid,
                         int(row.get("number", 0)) + int(row.get("bonus", 0)), row.get("benefitId") or "-")
-        benefits = _active_benefits(st)
-    return build_response(user, userData={"userPoint": _user_point(user)},
-                          userStone={"freeStone": user.free_stone if user else 0, "payStone": user.pay_stone if user else 0},
+    return build_response(user, userData={"userPoint": _user_point(user)}, userStone=_user_stone(user),
                           paymentInfo={"cesaLimitAge": 20, "chargeMoneyThisMonth": 0, "lastchargeMoneyThisMonth": 0},
-                          userBenefits=benefits, receiptStatus=1)
+                          userBenefits=granted, receiptStatus=1)
 
 
 @register(132)  # GET /campaign/pincode (no callers) / 136 PUT /campaign/pincode/status: KHchi avatar link
